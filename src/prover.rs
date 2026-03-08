@@ -1,0 +1,300 @@
+use ff::{Field, PrimeField};
+use nova_snark::{
+    nova::{CompressedSNARK, PublicParams, RecursiveSNARK, VerifierKey},
+    provider::{PallasEngine, VestaEngine},
+    traits::{snark::RelaxedR1CSSNARKTrait, Engine},
+};
+use std::time::Instant;
+
+use crate::circuit::{TimestampCircuit, VdfIteration};
+use crate::persist::{ChainState, DataDir};
+use crate::types::StepRecord;
+
+pub type E1 = PallasEngine;
+pub type E2 = VestaEngine;
+type EE1 = nova_snark::provider::ipa_pc::EvaluationEngine<E1>;
+type EE2 = nova_snark::provider::ipa_pc::EvaluationEngine<E2>;
+type S1 = nova_snark::spartan::snark::RelaxedR1CSSNARK<E1, EE1>;
+type S2 = nova_snark::spartan::snark::RelaxedR1CSSNARK<E2, EE2>;
+
+pub type G1 = <E1 as Engine>::GE;
+pub type F1 = <E1 as Engine>::Scalar;
+type Circuit = TimestampCircuit<G1>;
+type CompSNARK = CompressedSNARK<E1, E2, Circuit, S1, S2>;
+type CompVK = VerifierKey<E1, E2, Circuit, S1, S2>;
+
+/// Number of MinRoot iterations per proof step.
+pub const ITERS_PER_STEP: usize = 1024;
+
+pub struct ProverState {
+    pp: PublicParams<E1, E2, Circuit>,
+    recursive_snark: Option<RecursiveSNARK<E1, E2, Circuit>>,
+    pub step_count: usize,
+    pub vdf_x: F1,
+    pub vdf_y: F1,
+    z0: Vec<F1>,
+    pub genesis_timestamp: u64,
+}
+
+impl ProverState {
+    /// Generate public parameters (always needed, ~7s).
+    fn generate_pp() -> PublicParams<E1, E2, Circuit> {
+        println!("Generating public parameters...");
+        let start = Instant::now();
+        let dummy = TimestampCircuit {
+            seq: vec![
+                VdfIteration {
+                    x_i: F1::ZERO,
+                    y_i: F1::ZERO,
+                    x_i_plus_1: F1::ZERO,
+                    y_i_plus_1: F1::ZERO,
+                };
+                ITERS_PER_STEP
+            ],
+            merkle_root: F1::ZERO,
+        };
+        let pp = PublicParams::<E1, E2, Circuit>::setup(
+            &dummy,
+            &*S1::ck_floor(),
+            &*S2::ck_floor(),
+        )
+        .expect("public parameter setup failed");
+        println!("Public parameters ready in {:?}", start.elapsed());
+        pp
+    }
+
+    /// Fresh start from genesis.
+    pub fn setup() -> Self {
+        let pp = Self::generate_pp();
+        ProverState {
+            pp,
+            recursive_snark: None,
+            step_count: 0,
+            vdf_x: F1::ZERO,
+            vdf_y: F1::ONE,
+            z0: vec![F1::ZERO, F1::ONE],
+            genesis_timestamp: now(),
+        }
+    }
+
+    /// Load from disk and replay the proof chain. Returns (ProverState, recovered StepRecords).
+    pub fn recover(data: &DataDir) -> Option<(Self, Vec<StepRecord>)> {
+        let state = data.load_chain_state()?;
+        let records = data.load_step_records();
+
+        if records.len() != state.step_count {
+            eprintln!(
+                "State says {} steps but found {} records — starting fresh.",
+                state.step_count,
+                records.len()
+            );
+            return None;
+        }
+        if records.is_empty() {
+            return None;
+        }
+
+        println!(
+            "Found {} steps on disk. Rebuilding proof chain...",
+            records.len()
+        );
+        let start = Instant::now();
+
+        let pp = Self::generate_pp();
+        let mut prover = ProverState {
+            pp,
+            recursive_snark: None,
+            step_count: 0,
+            vdf_x: F1::ZERO,
+            vdf_y: F1::ONE,
+            z0: vec![F1::ZERO, F1::ONE],
+            genesis_timestamp: state.genesis_timestamp,
+        };
+
+        for (i, rec) in records.iter().enumerate() {
+            let root_bytes = hex::decode(&rec.merkle_root).ok()?;
+            let root: [u8; 32] = root_bytes.try_into().ok()?;
+            if let Err(e) = prover.prove_step(&root) {
+                eprintln!("Replay failed at step {}: {} — starting fresh.", i, e);
+                return None;
+            }
+        }
+
+        println!(
+            "Recovered {} steps in {:?}. Chain intact.",
+            prover.step_count,
+            start.elapsed()
+        );
+
+        Some((prover, records))
+    }
+
+    /// Prove one step: advance VDF and commit a blob batch.
+    pub fn prove_step(&mut self, merkle_root_bytes: &[u8; 32]) -> Result<(), String> {
+        let start = Instant::now();
+
+        let mr_field = bytes_to_field(merkle_root_bytes);
+
+        let (_z0, iterations) =
+            VdfIteration::<G1>::compute(ITERS_PER_STEP, &self.vdf_x, &self.vdf_y, &mr_field);
+
+        let circuit = TimestampCircuit {
+            seq: iterations.clone(),
+            merkle_root: mr_field,
+        };
+
+        let last = iterations.last().unwrap();
+        let new_x = last.x_i_plus_1;
+        let new_y = last.y_i_plus_1;
+
+        if self.recursive_snark.is_none() {
+            let snark = RecursiveSNARK::<E1, E2, Circuit>::new(&self.pp, &circuit, &self.z0)
+                .map_err(|e| format!("init snark: {e:?}"))?;
+            self.recursive_snark = Some(snark);
+        }
+
+        self.recursive_snark
+            .as_mut()
+            .unwrap()
+            .prove_step(&self.pp, &circuit)
+            .map_err(|e| format!("prove_step: {e:?}"))?;
+
+        self.step_count += 1;
+        self.vdf_x = new_x;
+        self.vdf_y = new_y;
+
+        println!(
+            "Step {} proved in {:?} ({} VDF iters)",
+            self.step_count,
+            start.elapsed(),
+            ITERS_PER_STEP
+        );
+        Ok(())
+    }
+
+    /// Verify the entire proof chain from genesis.
+    pub fn verify(&self) -> Result<Vec<F1>, String> {
+        let snark = self
+            .recursive_snark
+            .as_ref()
+            .ok_or("no proof yet")?;
+        snark
+            .verify(&self.pp, self.step_count, &self.z0)
+            .map_err(|e| format!("verify: {e:?}"))
+    }
+
+    /// Compress the recursive SNARK into a constant-size proof suitable for export.
+    /// Returns (compressed_proof_bytes, verifier_key_bytes).
+    pub fn compress(&self) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let snark = self
+            .recursive_snark
+            .as_ref()
+            .ok_or("no proof yet")?;
+
+        println!("Compressing proof ({} steps)...", self.step_count);
+        let start = Instant::now();
+
+        let (pk, vk) = CompSNARK::setup(&self.pp)
+            .map_err(|e| format!("compressed setup: {e:?}"))?;
+
+        let compressed = CompSNARK::prove(&self.pp, &pk, snark)
+            .map_err(|e| format!("compressed prove: {e:?}"))?;
+
+        // Self-verify before exporting
+        compressed
+            .verify(&vk, self.step_count, &self.z0)
+            .map_err(|e| format!("compressed verify: {e:?}"))?;
+
+        println!("Compressed and verified in {:?}", start.elapsed());
+
+        let proof_bytes = bincode::serialize(&compressed).map_err(|e| e.to_string())?;
+        let vk_bytes = bincode::serialize(&vk).map_err(|e| e.to_string())?;
+
+        Ok((proof_bytes, vk_bytes))
+    }
+
+    /// Snapshot current state for disk persistence.
+    pub fn chain_state(&self) -> ChainState {
+        ChainState {
+            genesis_timestamp: self.genesis_timestamp,
+            step_count: self.step_count,
+            vdf_x_hex: field_to_hex(&self.vdf_x),
+            vdf_y_hex: field_to_hex(&self.vdf_y),
+        }
+    }
+}
+
+/// Verify a compressed proof from its serialized bytes.
+/// This is the standalone verification path — no ProverState needed.
+pub fn verify_compressed(proof_bytes: &[u8], vk_bytes: &[u8], step_count: usize) -> Result<(), String> {
+    let vk: CompVK = bincode::deserialize(vk_bytes).map_err(|e| format!("deserialize vk: {e}"))?;
+    let compressed: CompSNARK =
+        bincode::deserialize(proof_bytes).map_err(|e| format!("deserialize proof: {e}"))?;
+    let z0 = vec![F1::ZERO, F1::ONE];
+    compressed
+        .verify(&vk, step_count, &z0)
+        .map_err(|e| format!("verify: {e:?}"))?;
+    Ok(())
+}
+
+/// Convert a 32-byte hash to a field element (uses lower 128 bits).
+fn bytes_to_field(hash: &[u8; 32]) -> F1 {
+    let lo = u128::from_le_bytes(hash[..16].try_into().unwrap());
+    F1::from_u128(lo)
+}
+
+/// Encode a field element as hex (little-endian repr bytes).
+pub fn field_to_hex(f: &F1) -> String {
+    hex::encode(f.to_repr().as_ref())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::merkle;
+
+    #[test]
+    fn prove_and_verify_one_step() {
+        let mut prover = ProverState::setup();
+        let root = merkle::sha256(b"hello world");
+        prover.prove_step(&root).expect("prove failed");
+        assert_eq!(prover.step_count, 1);
+        let z_out = prover.verify().expect("verify failed");
+        assert_eq!(z_out.len(), 2);
+    }
+
+    #[test]
+    fn compress_and_verify_standalone() {
+        let mut prover = ProverState::setup();
+        prover
+            .prove_step(&merkle::sha256(b"compress test"))
+            .expect("prove failed");
+        let (proof_bytes, vk_bytes) = prover.compress().expect("compress failed");
+        println!(
+            "Compressed proof: {} bytes, VK: {} bytes",
+            proof_bytes.len(),
+            vk_bytes.len()
+        );
+        verify_compressed(&proof_bytes, &vk_bytes, 1).expect("standalone verify failed");
+    }
+
+    #[test]
+    fn prove_and_verify_two_steps() {
+        let mut prover = ProverState::setup();
+        prover
+            .prove_step(&merkle::sha256(b"batch1"))
+            .expect("step 1");
+        prover
+            .prove_step(&merkle::sha256(b"batch2"))
+            .expect("step 2");
+        assert_eq!(prover.step_count, 2);
+        prover.verify().expect("verify failed");
+    }
+}
