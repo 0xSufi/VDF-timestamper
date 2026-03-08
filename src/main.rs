@@ -8,6 +8,7 @@ mod metrics;
 mod persist;
 mod prover;
 mod rate_limit;
+mod timelock;
 mod types;
 
 use std::net::SocketAddr;
@@ -58,10 +59,15 @@ async fn main() {
     let s = state.clone();
     tokio::spawn(async move { step_loop(s).await });
 
+    // Background tlock auto-decrypt loop (polls drand beacon)
+    let s = state.clone();
+    tokio::spawn(async move { timelock::auto_decrypt_loop(s).await });
+
     let addr = "0.0.0.0:3333";
     info!(addr, "Listening");
     info!("  POST /blob                - submit plaintext blob");
-    info!("  POST /blob/encrypted      - submit encrypted blob");
+    info!("  POST /blob/encrypted      - submit encrypted blob (voluntary reveal)");
+    info!("  POST /blob/timelock       - submit timelock-encrypted blob (auto-reveal)");
     info!("  POST /reveal              - reveal encryption key");
     info!("  GET  /status              - current state");
     info!("  GET  /step/{{n}}            - step details");

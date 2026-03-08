@@ -27,6 +27,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/blob", post(submit_blob))
         .route("/blob/encrypted", post(submit_encrypted_blob))
+        .route("/blob/timelock", post(submit_timelock_blob))
         .route("/reveal", post(reveal_blob))
         .route("/status", get(get_status))
         .route("/step/{n}", get(get_step))
@@ -53,6 +54,9 @@ async fn submit_blob(
         encrypted: false,
         nonce_hex: None,
         commitment_hex: None,
+        tlock_ciphertext_hex: None,
+        tlock_round: None,
+        tlock_decrypted: None,
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
@@ -81,6 +85,40 @@ async fn submit_encrypted_blob(
         encrypted: true,
         nonce_hex: Some(sub.nonce_hex),
         commitment_hex: Some(sub.commitment_hex),
+        tlock_ciphertext_hex: None,
+        tlock_round: None,
+        tlock_decrypted: None,
+    };
+    let mut q = state.blob_queue.lock().await;
+    let pos = q.len();
+    q.push(blob);
+    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+    Ok(Json(BlobResponse {
+        blob_hash: hash,
+        queue_position: pos,
+    }))
+}
+
+async fn submit_timelock_blob(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(sub): Json<TimelockBlobSubmission>,
+) -> Result<Json<BlobResponse>, StatusCode> {
+    if !state.rate_limiter.check(addr.ip()).await {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    // Hash the AES ciphertext for identification
+    let hash = hex::encode(merkle::sha256(sub.ciphertext_hex.as_bytes()));
+    let blob = Blob {
+        sequencer_id: sub.sequencer_id,
+        data: sub.ciphertext_hex,
+        received_at: now(),
+        encrypted: true,
+        nonce_hex: Some(sub.nonce_hex),
+        commitment_hex: Some(sub.commitment_hex),
+        tlock_ciphertext_hex: Some(sub.tlock_ciphertext_hex),
+        tlock_round: Some(sub.tlock_round),
+        tlock_decrypted: Some(false),
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();

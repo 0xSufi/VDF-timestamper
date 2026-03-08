@@ -1,5 +1,6 @@
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::time::Duration;
 
@@ -23,6 +24,14 @@ struct Args {
     /// Encrypt blobs before submission (censorship resistance)
     #[arg(short, long, default_value = "true")]
     encrypt: bool,
+
+    /// Use timelock encryption (auto-reveal via drand beacon)
+    #[arg(long)]
+    timelock: bool,
+
+    /// Timelock delay in seconds (default 30 = ~10 drand rounds ahead)
+    #[arg(long, default_value = "30")]
+    timelock_delay: u64,
 }
 
 #[derive(Serialize)]
@@ -40,6 +49,16 @@ struct EncryptedSub {
 }
 
 #[derive(Serialize)]
+struct TimelockSub {
+    sequencer_id: String,
+    ciphertext_hex: String,
+    nonce_hex: String,
+    commitment_hex: String,
+    tlock_ciphertext_hex: String,
+    tlock_round: u64,
+}
+
+#[derive(Serialize)]
 struct KeyRecord {
     blob_index: u64,
     blob_hash: String,
@@ -54,11 +73,20 @@ struct Resp {
     queue_position: usize,
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
+#[derive(Deserialize)]
+struct DrandInfo {
+    public_key: String,
+    period: u64,
+    genesis_time: u64,
+}
+
+#[derive(Deserialize)]
+struct DrandBeacon {
+    round: u64,
+}
+
+fn sha256_hash(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
 }
 
 fn generate_key() -> [u8; 32] {
@@ -68,8 +96,11 @@ fn generate_key() -> [u8; 32] {
     key
 }
 
-fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> (Vec<u8>, [u8; 12]) {
-    use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
+fn encrypt_aes(key: &[u8; 32], plaintext: &[u8]) -> (Vec<u8>, [u8; 12]) {
+    use aes_gcm::{
+        aead::{Aead, KeyInit},
+        Aes256Gcm, Nonce,
+    };
     use rand::RngCore;
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce_bytes = [0u8; 12];
@@ -83,12 +114,33 @@ fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> (Vec<u8>, [u8; 12]) {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let client = reqwest::Client::new();
-    let mode = if args.encrypt { "encrypted" } else { "plaintext" };
+    let mode = if args.timelock {
+        "timelock"
+    } else if args.encrypt {
+        "encrypted"
+    } else {
+        "plaintext"
+    };
     println!("Sequencer '{}' → {} ({})", args.id, args.server, mode);
 
-    // Open key file for encrypted mode
+    // For timelock mode, fetch drand chain info
+    let drand_info = if args.timelock {
+        let chain_hash = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971";
+        let url = format!("https://api.drand.sh/{chain_hash}/info");
+        let info: DrandInfo = client.get(&url).send().await?.json().await?;
+        println!(
+            "  Drand quicknet: period={}s, genesis={}",
+            info.period, info.genesis_time
+        );
+        println!("  Timelock delay: {}s (~{} rounds ahead)", args.timelock_delay, args.timelock_delay / info.period);
+        Some(info)
+    } else {
+        None
+    };
+
+    // Open key file for encrypted mode (not needed for timelock — auto-decrypted)
     let key_file_path = format!("keys_{}.jsonl", args.id);
-    let mut key_file = if args.encrypt {
+    let mut key_file = if args.encrypt && !args.timelock {
         Some(
             std::fs::OpenOptions::new()
                 .create(true)
@@ -99,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    if args.encrypt {
+    if args.encrypt && !args.timelock {
         println!("Keys saved to: {key_file_path}");
     }
 
@@ -114,10 +166,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_millis();
         let data = format!("{}-{}-{}", args.id, i, ts);
 
-        if args.encrypt {
+        if args.timelock {
+            let info = drand_info.as_ref().unwrap();
+            let pk = hex::decode(&info.public_key)?;
+
+            // Calculate target round: current time + delay
+            let now_secs = (ts / 1000) as u64;
+            let target_round = if now_secs > info.genesis_time {
+                (now_secs + args.timelock_delay - info.genesis_time) / info.period + 1
+            } else {
+                1
+            };
+
+            // Generate random 16-byte file key
+            let mut file_key = [0u8; 16];
+            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut file_key);
+
+            // tlock-encrypt the file key
+            let mut tlock_ct = Vec::new();
+            tlock::encrypt(&mut tlock_ct, &file_key[..], &pk, target_round)?;
+
+            // AES-GCM encrypt the data with SHA256(file_key)
+            let aes_key: [u8; 32] = Sha256::digest(&file_key).into();
+            let (aes_ct, nonce) = encrypt_aes(&aes_key, data.as_bytes());
+            let commitment = hex::encode(sha256_hash(data.as_bytes()));
+
+            match client
+                .post(format!("{}/blob/timelock", args.server))
+                .json(&TimelockSub {
+                    sequencer_id: args.id.clone(),
+                    ciphertext_hex: hex::encode(&aes_ct),
+                    nonce_hex: hex::encode(nonce),
+                    commitment_hex: commitment,
+                    tlock_ciphertext_hex: hex::encode(&tlock_ct),
+                    tlock_round: target_round,
+                })
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    if let Ok(r) = resp.json::<Resp>().await {
+                        println!(
+                            "[{}] #{i}: hash={}... pos={} (timelock round={target_round})",
+                            args.id,
+                            &r.blob_hash[..12],
+                            r.queue_position
+                        );
+                    }
+                }
+                Err(e) => eprintln!("[{}] error: {e}", args.id),
+            }
+        } else if args.encrypt {
             let key = generate_key();
-            let (ciphertext, nonce) = encrypt(&key, data.as_bytes());
-            let commitment = hex::encode(sha256(data.as_bytes()));
+            let (ciphertext, nonce) = encrypt_aes(&key, data.as_bytes());
+            let commitment = hex::encode(sha256_hash(data.as_bytes()));
 
             match client
                 .post(format!("{}/blob/encrypted", args.server))

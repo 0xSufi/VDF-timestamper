@@ -12,6 +12,12 @@ pub struct Blob {
     pub nonce_hex: Option<String>,
     #[serde(default)]
     pub commitment_hex: Option<String>, // SHA256(plaintext) — proves content was fixed at submission
+    #[serde(default)]
+    pub tlock_ciphertext_hex: Option<String>, // tlock-encrypted file key (IBE ciphertext)
+    #[serde(default)]
+    pub tlock_round: Option<u64>, // target drand round for auto-decrypt
+    #[serde(default)]
+    pub tlock_decrypted: Option<bool>, // true once auto-decrypted by drand beacon
 }
 
 /// Record of a completed proof step.
@@ -83,6 +89,16 @@ pub struct EncryptedBlobSubmission {
     pub ciphertext_hex: String,
     pub nonce_hex: String,
     pub commitment_hex: String, // SHA256(plaintext)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TimelockBlobSubmission {
+    pub sequencer_id: String,
+    pub ciphertext_hex: String,         // AES-GCM encrypted data
+    pub nonce_hex: String,              // AES nonce
+    pub commitment_hex: String,         // SHA256(plaintext)
+    pub tlock_ciphertext_hex: String,   // tlock-encrypted file key
+    pub tlock_round: u64,               // target drand round
 }
 
 #[derive(Debug, Deserialize)]
