@@ -1,0 +1,94 @@
+use serde::{Deserialize, Serialize};
+
+/// A blob submitted by a sequencer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Blob {
+    pub sequencer_id: String,
+    pub data: String,
+    pub received_at: u64,
+}
+
+/// Record of a completed proof step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepRecord {
+    pub step_number: usize,
+    pub vdf_x: String,
+    pub vdf_y: String,
+    pub merkle_root: String,
+    pub blobs: Vec<Blob>,
+    pub created_at: u64,
+    // Data availability fields (Option for backward compat)
+    #[serde(default)]
+    pub da_chunk_root: Option<String>,
+    #[serde(default)]
+    pub da_total_chunks: Option<usize>,
+    #[serde(default)]
+    pub da_data_chunks: Option<usize>,
+    #[serde(default)]
+    pub da_original_len: Option<usize>,
+}
+
+// -- API request/response types --
+
+#[derive(Debug, Deserialize)]
+pub struct BlobSubmission {
+    pub sequencer_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlobResponse {
+    pub blob_hash: String,
+    pub queue_position: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    pub current_step: usize,
+    pub pending_blobs: usize,
+    pub latest_merkle_root: String,
+    pub total_blobs_committed: usize,
+    pub chain_age_seconds: u64,
+    pub genesis_timestamp: u64,
+    pub latest_step_timestamp: u64,
+    pub vdf_iterations_total: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StepResponse {
+    pub step: StepRecord,
+    pub proof_available: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifyResponse {
+    pub valid: bool,
+    pub steps_verified: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChunkResponse {
+    pub step_number: usize,
+    pub chunk_index: usize,
+    pub total_chunks: usize,
+    pub data_hex: String,
+    pub merkle_proof: MerkleProofResponse,
+    pub chunk_merkle_root: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MerkleProofResponse {
+    pub leaf_index: usize,
+    pub siblings_hex: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProofExport {
+    pub step_count: usize,
+    pub genesis_timestamp: u64,
+    pub compressed_proof_hex: String,
+    pub verifier_key_hex: String,
+    pub proof_size_bytes: usize,
+    pub vk_size_bytes: usize,
+}

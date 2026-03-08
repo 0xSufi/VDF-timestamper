@@ -1,0 +1,27 @@
+[package]
+name = "vdf-timestamper"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "vdf-timestamper"
+path = "src/main.rs"
+
+[[bin]]
+name = "sequencer"
+path = "src/bin/sequencer.rs"
+
+[dependencies]
+nova-snark = "0.60"
+ff = "0.13"
+num-bigint = "0.4"
+sha2 = "0.10"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+clap = { version = "4", features = ["derive"] }
+bincode = "1"
+reed-solomon-erasure = "6"
