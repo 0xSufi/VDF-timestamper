@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
-use crate::types::StepRecord;
 use serde::{Deserialize, Serialize};
+
+use crate::types::StepRecord;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChainState {
@@ -13,7 +13,13 @@ pub struct ChainState {
     pub vdf_y_hex: String,
 }
 
+/// Persistence layer backed by sled (chain state + step records) and filesystem (chunks, reveals).
+///
+/// Chain state and step records are written atomically via sled batch operations,
+/// preventing data loss on crash between prove_step and disk persist.
+#[derive(Clone)]
 pub struct DataDir {
+    db: sled::Db,
     base: PathBuf,
 }
 
@@ -21,40 +27,54 @@ impl DataDir {
     pub fn open(path: &str) -> Self {
         let base = PathBuf::from(path);
         fs::create_dir_all(&base).expect("failed to create data directory");
-        DataDir { base }
+        let db = sled::open(base.join("db")).expect("failed to open sled database");
+        DataDir { db, base }
     }
 
-    fn state_path(&self) -> PathBuf {
-        self.base.join("chain_state.json")
+    /// Save chain state + step record atomically in a single sled batch.
+    /// This is the crash-safe write path: either both are persisted or neither.
+    pub fn save_step_atomic(
+        &self,
+        state: &ChainState,
+        record: &StepRecord,
+    ) -> Result<(), String> {
+        let state_bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        let record_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        let step_key = format!("step:{:08}", record.step_number);
+
+        let mut batch = sled::Batch::default();
+        batch.insert("chain_state", state_bytes);
+        batch.insert(step_key.as_bytes(), record_bytes);
+
+        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
+        self.db.flush().map_err(|e| e.to_string())?;
+        Ok(())
     }
 
-    fn steps_path(&self) -> PathBuf {
-        self.base.join("steps.jsonl")
-    }
-
+    /// Save chain state only (used for initial genesis write).
     pub fn save_chain_state(&self, state: &ChainState) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-        let tmp = self.state_path().with_extension("tmp");
-        fs::write(&tmp, &json).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, self.state_path()).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        self.db
+            .insert("chain_state", bytes)
+            .map_err(|e| e.to_string())?;
+        self.db.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn load_chain_state(&self) -> Option<ChainState> {
-        let data = fs::read_to_string(self.state_path()).ok()?;
-        serde_json::from_str(&data).ok()
+        let bytes = self.db.get("chain_state").ok()??;
+        serde_json::from_slice(&bytes).ok()
     }
 
-    pub fn append_step_record(&self, record: &StepRecord) -> Result<(), String> {
-        let line = serde_json::to_string(record).map_err(|e| e.to_string())?;
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.steps_path())
-            .map_err(|e| e.to_string())?;
-        writeln!(f, "{}", line).map_err(|e| e.to_string())?;
-        Ok(())
+    pub fn load_step_records(&self) -> Vec<StepRecord> {
+        self.db
+            .scan_prefix("step:")
+            .filter_map(|r| r.ok())
+            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .collect()
     }
+
+    // -- Filesystem-based storage for large binary data --
 
     fn chunks_dir(&self, step: usize) -> PathBuf {
         self.base.join("chunks").join(step.to_string())
@@ -84,7 +104,9 @@ impl DataDir {
     }
 
     fn reveal_path(&self, step: usize, blob_index: usize) -> PathBuf {
-        self.base.join("reveals").join(format!("{step}_{blob_index}.json"))
+        self.base
+            .join("reveals")
+            .join(format!("{step}_{blob_index}.json"))
     }
 
     pub fn save_reveal(
@@ -112,15 +134,103 @@ impl DataDir {
             v["plaintext"].as_str()?.to_string(),
         ))
     }
+}
 
-    pub fn load_step_records(&self) -> Vec<StepRecord> {
-        let Ok(file) = fs::File::open(self.steps_path()) else {
-            return vec![];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Blob;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_data_dir() -> DataDir {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = format!("/tmp/vdf-sled-test-{}-{}", std::process::id(), n);
+        DataDir::open(&path)
+    }
+
+    #[test]
+    fn chain_state_roundtrip() {
+        let dd = tmp_data_dir();
+        let state = ChainState {
+            genesis_timestamp: 1000,
+            step_count: 5,
+            vdf_x_hex: "aa".into(),
+            vdf_y_hex: "bb".into(),
         };
-        std::io::BufReader::new(file)
-            .lines()
-            .filter_map(|line| line.ok())
-            .filter_map(|line| serde_json::from_str(&line).ok())
-            .collect()
+        dd.save_chain_state(&state).unwrap();
+        let loaded = dd.load_chain_state().unwrap();
+        assert_eq!(loaded.step_count, 5);
+        assert_eq!(loaded.genesis_timestamp, 1000);
+    }
+
+    #[test]
+    fn atomic_step_save() {
+        let dd = tmp_data_dir();
+        let state = ChainState {
+            genesis_timestamp: 1000,
+            step_count: 1,
+            vdf_x_hex: "xx".into(),
+            vdf_y_hex: "yy".into(),
+        };
+        let record = StepRecord {
+            step_number: 0,
+            vdf_x: "xx".into(),
+            vdf_y: "yy".into(),
+            merkle_root: "rr".into(),
+            blobs: vec![Blob {
+                sequencer_id: "s1".into(),
+                data: "hello".into(),
+                received_at: 100,
+                encrypted: false,
+                nonce_hex: None,
+                commitment_hex: None,
+            }],
+            created_at: 100,
+            da_chunk_root: None,
+            da_total_chunks: None,
+            da_data_chunks: None,
+            da_original_len: None,
+        };
+        dd.save_step_atomic(&state, &record).unwrap();
+
+        let loaded_state = dd.load_chain_state().unwrap();
+        assert_eq!(loaded_state.step_count, 1);
+
+        let records = dd.load_step_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].blobs[0].data, "hello");
+    }
+
+    #[test]
+    fn step_records_preserve_order() {
+        let dd = tmp_data_dir();
+        for i in 0..5 {
+            let state = ChainState {
+                genesis_timestamp: 1000,
+                step_count: i + 1,
+                vdf_x_hex: format!("x{i}"),
+                vdf_y_hex: format!("y{i}"),
+            };
+            let record = StepRecord {
+                step_number: i,
+                vdf_x: format!("x{i}"),
+                vdf_y: format!("y{i}"),
+                merkle_root: format!("r{i}"),
+                blobs: vec![],
+                created_at: 100 + i as u64,
+                da_chunk_root: None,
+                da_total_chunks: None,
+                da_data_chunks: None,
+                da_original_len: None,
+            };
+            dd.save_step_atomic(&state, &record).unwrap();
+        }
+
+        let records = dd.load_step_records();
+        assert_eq!(records.len(), 5);
+        for (i, r) in records.iter().enumerate() {
+            assert_eq!(r.step_number, i);
+        }
     }
 }

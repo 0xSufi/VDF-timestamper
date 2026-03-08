@@ -3,6 +3,7 @@ mod circuit;
 mod crypto;
 mod erasure;
 mod merkle;
+mod metrics;
 mod persist;
 mod prover;
 mod types;
@@ -10,6 +11,7 @@ mod types;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tracing::{error, info};
 
 use api::AppState;
 use persist::DataDir;
@@ -20,7 +22,9 @@ const DATA_PATH: &str = "data";
 
 #[tokio::main]
 async fn main() {
-    println!("=== VDF Timestamping Server ===\n");
+    tracing_subscriber::fmt::init();
+
+    info!("=== VDF Timestamping Server ===");
 
     let data = DataDir::open(DATA_PATH);
 
@@ -28,7 +32,7 @@ async fn main() {
     let (prover, recovered_records) = match ProverState::recover(&data) {
         Some((p, recs)) => (p, recs),
         None => {
-            println!("Starting fresh chain.");
+            info!("Starting fresh chain");
             let p = ProverState::setup();
             data.save_chain_state(&p.chain_state())
                 .expect("failed to save initial state");
@@ -40,7 +44,7 @@ async fn main() {
         prover: Mutex::new(prover),
         blob_queue: Mutex::new(Vec::new()),
         step_records: Mutex::new(recovered_records),
-        data: DataDir::open(DATA_PATH),
+        data: data.clone(),
     });
 
     // Background step loop
@@ -48,15 +52,16 @@ async fn main() {
     tokio::spawn(async move { step_loop(s).await });
 
     let addr = "0.0.0.0:3333";
-    println!("Listening on {addr}");
-    println!("  POST /blob                — submit plaintext blob");
-    println!("  POST /blob/encrypted      — submit encrypted blob");
-    println!("  POST /reveal              — reveal encryption key");
-    println!("  GET  /status              — current state");
-    println!("  GET  /step/{{n}}            — step details");
-    println!("  GET  /verify              — verify proof chain");
-    println!("  GET  /proof/export        — download compressed proof");
-    println!("  GET  /step/{{n}}/chunk/{{i}} — DA chunk + merkle proof\n");
+    info!(addr, "Listening");
+    info!("  POST /blob                - submit plaintext blob");
+    info!("  POST /blob/encrypted      - submit encrypted blob");
+    info!("  POST /reveal              - reveal encryption key");
+    info!("  GET  /status              - current state");
+    info!("  GET  /step/{{n}}            - step details");
+    info!("  GET  /verify              - verify proof chain");
+    info!("  GET  /proof/export        - download compressed proof");
+    info!("  GET  /step/{{n}}/chunk/{{i}} - DA chunk + merkle proof");
+    info!("  GET  /metrics             - prometheus metrics");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, api::router(state)).await.unwrap();
@@ -75,7 +80,8 @@ async fn step_loop(state: Arc<AppState>) {
             std::mem::take(&mut *q)
         };
 
-        println!("Step: processing {} blobs...", blobs.len());
+        info!(count = blobs.len(), "Processing blobs");
+        metrics::BLOB_QUEUE_LENGTH.set(0);
 
         let mut leaf_hashes: Vec<[u8; 32]> = blobs
             .iter()
@@ -84,8 +90,13 @@ async fn step_loop(state: Arc<AppState>) {
         let root = merkle::merkle_root(&mut leaf_hashes);
 
         let mut prover = state.prover.lock().await;
+        let step_start = std::time::Instant::now();
         match prover.prove_step(&root) {
             Ok(()) => {
+                metrics::VDF_STEP_DURATION.observe(step_start.elapsed().as_secs_f64());
+                metrics::STEPS_TOTAL.inc();
+                metrics::BLOBS_COMMITTED.inc_by(blobs.len() as u64);
+
                 let step_num = prover.step_count - 1;
 
                 // Erasure-encode the blob batch for data availability
@@ -97,9 +108,11 @@ async fn step_loop(state: Arc<AppState>) {
                 let chunk_tree = merkle::MerkleTree::build(&chunk_hashes);
                 let chunk_root = chunk_tree.root();
 
+                metrics::DA_CHUNKS_ENCODED.inc_by(chunks.len() as u64);
+
                 // Save chunks to disk
                 if let Err(e) = state.data.save_chunks(step_num, &chunks) {
-                    eprintln!("Failed to save chunks: {e}");
+                    error!(error = %e, "Failed to save chunks");
                 }
 
                 let record = StepRecord {
@@ -115,24 +128,22 @@ async fn step_loop(state: Arc<AppState>) {
                     da_original_len: Some(original_len),
                 };
 
-                // Persist to disk
-                if let Err(e) = state.data.append_step_record(&record) {
-                    eprintln!("Failed to save step record: {e}");
-                }
-                if let Err(e) = state.data.save_chain_state(&prover.chain_state()) {
-                    eprintln!("Failed to save chain state: {e}");
+                // Atomic persist: chain state + step record in one sled batch
+                if let Err(e) = state.data.save_step_atomic(&prover.chain_state(), &record) {
+                    error!(error = %e, "Failed to persist step atomically");
                 }
 
                 state.step_records.lock().await.push(record);
-                println!(
-                    "Step {} done — {} blobs committed, {} DA chunks.\n",
-                    prover.step_count,
-                    blobs.len(),
-                    chunks.len()
+                info!(
+                    step = prover.step_count,
+                    blobs = blobs.len(),
+                    da_chunks = chunks.len(),
+                    "Step complete"
                 );
             }
             Err(e) => {
-                eprintln!("Step failed: {e}");
+                error!(error = %e, "Step failed");
+                metrics::PROOF_VERIFY_FAILURES.inc();
                 let mut q = state.blob_queue.lock().await;
                 let mut returned = blobs;
                 returned.append(&mut *q);

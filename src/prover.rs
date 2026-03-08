@@ -5,6 +5,7 @@ use nova_snark::{
     traits::{snark::RelaxedR1CSSNARKTrait, Engine},
 };
 use std::time::Instant;
+use tracing::{error, info, warn};
 
 use crate::circuit::{TimestampCircuit, VdfIteration};
 use crate::persist::{ChainState, DataDir};
@@ -39,7 +40,7 @@ pub struct ProverState {
 impl ProverState {
     /// Generate public parameters (always needed, ~7s).
     fn generate_pp() -> PublicParams<E1, E2, Circuit> {
-        println!("Generating public parameters...");
+        info!(iters = ITERS_PER_STEP, "Generating public parameters");
         let start = Instant::now();
         let dummy = TimestampCircuit {
             seq: vec![
@@ -59,7 +60,7 @@ impl ProverState {
             &*S2::ck_floor(),
         )
         .expect("public parameter setup failed");
-        println!("Public parameters ready in {:?}", start.elapsed());
+        info!(elapsed = ?start.elapsed(), "Public parameters ready");
         pp
     }
 
@@ -83,10 +84,10 @@ impl ProverState {
         let records = data.load_step_records();
 
         if records.len() != state.step_count {
-            eprintln!(
-                "State says {} steps but found {} records — starting fresh.",
-                state.step_count,
-                records.len()
+            warn!(
+                expected = state.step_count,
+                found = records.len(),
+                "Step count mismatch, starting fresh"
             );
             return None;
         }
@@ -94,10 +95,7 @@ impl ProverState {
             return None;
         }
 
-        println!(
-            "Found {} steps on disk. Rebuilding proof chain...",
-            records.len()
-        );
+        info!(steps = records.len(), "Rebuilding proof chain from disk");
         let start = Instant::now();
 
         let pp = Self::generate_pp();
@@ -115,15 +113,15 @@ impl ProverState {
             let root_bytes = hex::decode(&rec.merkle_root).ok()?;
             let root: [u8; 32] = root_bytes.try_into().ok()?;
             if let Err(e) = prover.prove_step(&root) {
-                eprintln!("Replay failed at step {}: {} — starting fresh.", i, e);
+                error!(step = i, error = %e, "Replay failed, starting fresh");
                 return None;
             }
         }
 
-        println!(
-            "Recovered {} steps in {:?}. Chain intact.",
-            prover.step_count,
-            start.elapsed()
+        info!(
+            steps = prover.step_count,
+            elapsed = ?start.elapsed(),
+            "Recovery complete"
         );
 
         Some((prover, records))
@@ -163,11 +161,11 @@ impl ProverState {
         self.vdf_x = new_x;
         self.vdf_y = new_y;
 
-        println!(
-            "Step {} proved in {:?} ({} VDF iters)",
-            self.step_count,
-            start.elapsed(),
-            ITERS_PER_STEP
+        info!(
+            step = self.step_count,
+            elapsed = ?start.elapsed(),
+            iters = ITERS_PER_STEP,
+            "Step proved"
         );
         Ok(())
     }
@@ -191,7 +189,7 @@ impl ProverState {
             .as_ref()
             .ok_or("no proof yet")?;
 
-        println!("Compressing proof ({} steps)...", self.step_count);
+        info!(steps = self.step_count, "Compressing proof");
         let start = Instant::now();
 
         let (pk, vk) = CompSNARK::setup(&self.pp)
@@ -205,7 +203,7 @@ impl ProverState {
             .verify(&vk, self.step_count, &self.z0)
             .map_err(|e| format!("compressed verify: {e:?}"))?;
 
-        println!("Compressed and verified in {:?}", start.elapsed());
+        info!(elapsed = ?start.elapsed(), "Proof compressed and verified");
 
         let proof_bytes = bincode::serialize(&compressed).map_err(|e| e.to_string())?;
         let vk_bytes = bincode::serialize(&vk).map_err(|e| e.to_string())?;

@@ -28,6 +28,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/verify", get(verify))
         .route("/proof/export", get(export_proof))
         .route("/step/{n}/chunk/{index}", get(get_chunk))
+        .route("/metrics", get(metrics_endpoint))
         .with_state(state)
 }
 
@@ -47,6 +48,7 @@ async fn submit_blob(
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
     q.push(blob);
+    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
     Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
@@ -70,6 +72,7 @@ async fn submit_encrypted_blob(
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
     q.push(blob);
+    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
     Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
@@ -158,7 +161,7 @@ async fn reveal_blob(
 
     // Persist the reveal
     if let Err(e) = state.data.save_reveal(req.step_number, req.blob_index, &req.key_hex, &plaintext) {
-        eprintln!("Failed to save reveal: {e}");
+        tracing::error!(error = %e, "Failed to save reveal");
     }
 
     Json(RevealResponse {
@@ -209,11 +212,14 @@ async fn verify(State(state): State<Arc<AppState>>) -> Json<VerifyResponse> {
             steps_verified: prover.step_count,
             message: format!("Proof valid through step {}", prover.step_count),
         }),
-        Err(e) => Json(VerifyResponse {
-            valid: false,
-            steps_verified: 0,
-            message: e,
-        }),
+        Err(e) => {
+            crate::metrics::PROOF_VERIFY_FAILURES.inc();
+            Json(VerifyResponse {
+                valid: false,
+                steps_verified: 0,
+                message: e,
+            })
+        }
     }
 }
 
@@ -273,6 +279,10 @@ async fn export_proof(State(state): State<Arc<AppState>>) -> Json<Result<ProofEx
         })),
         Err(e) => Json(Err(e)),
     }
+}
+
+async fn metrics_endpoint() -> String {
+    crate::metrics::encode_metrics()
 }
 
 fn now() -> u64 {
