@@ -2,6 +2,7 @@ mod api;
 mod circuit;
 mod crypto;
 mod erasure;
+mod kzg_da;
 mod merkle;
 mod metrics;
 mod persist;
@@ -42,12 +43,15 @@ async fn main() {
         }
     };
 
+    let kzg_params = kzg_da::KzgParams::setup();
+
     let state = Arc::new(AppState {
         prover: Mutex::new(prover),
         blob_queue: Mutex::new(Vec::new()),
         step_records: Mutex::new(recovered_records),
         data: data.clone(),
         rate_limiter: rate_limit::RateLimiter::new(100), // 100 blobs/minute per IP
+        kzg_params,
     });
 
     // Background step loop
@@ -107,20 +111,72 @@ async fn step_loop(state: Arc<AppState>) {
 
                 let step_num = prover.step_count - 1;
 
-                // Erasure-encode the blob batch for data availability
+                // KZG erasure-encode the blob batch for data availability
                 let blob_bytes = serde_json::to_vec(&blobs).expect("serialize blobs");
                 let original_len = blob_bytes.len();
-                let chunks = erasure::encode(&blob_bytes);
+                let encoded = match state.kzg_params.encode(&blob_bytes) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        error!(error = %e, "KZG encode failed, falling back to RS");
+                        // Fallback to old RS encoding
+                        let chunks = erasure::encode(&blob_bytes);
+                        let chunk_hashes: Vec<[u8; 32]> =
+                            chunks.iter().map(|c| merkle::sha256(c)).collect();
+                        let chunk_tree = merkle::MerkleTree::build(&chunk_hashes);
+                        let chunk_root = chunk_tree.root();
+                        if let Err(e) = state.data.save_chunks(step_num, &chunks) {
+                            error!(error = %e, "Failed to save chunks");
+                        }
+                        metrics::DA_CHUNKS_ENCODED.inc_by(chunks.len() as u64);
+                        let record = StepRecord {
+                            step_number: step_num,
+                            vdf_x: prover::field_to_hex(&prover.vdf_x),
+                            vdf_y: prover::field_to_hex(&prover.vdf_y),
+                            merkle_root: hex::encode(root),
+                            blobs: blobs.clone(),
+                            created_at: now(),
+                            da_chunk_root: Some(hex::encode(chunk_root)),
+                            da_total_chunks: Some(chunks.len()),
+                            da_data_chunks: Some(erasure::DATA_SHARDS),
+                            da_original_len: Some(original_len),
+                            kzg_commitment_hex: None,
+                            kzg_vk_hex: None,
+                        };
+                        if let Err(e) =
+                            state.data.save_step_atomic(&prover.chain_state(), &record)
+                        {
+                            error!(error = %e, "Failed to persist step");
+                        }
+                        state.step_records.lock().await.push(record);
+                        info!(step = prover.step_count, blobs = blobs.len(), "Step complete (RS fallback)");
+                        continue;
+                    }
+                };
+
+                metrics::DA_CHUNKS_ENCODED.inc_by(encoded.n_total as u64);
+
+                // Merkle tree over KZG chunks
                 let chunk_hashes: Vec<[u8; 32]> =
-                    chunks.iter().map(|c| merkle::sha256(c)).collect();
+                    encoded.chunks.iter().map(|c| merkle::sha256(c)).collect();
                 let chunk_tree = merkle::MerkleTree::build(&chunk_hashes);
                 let chunk_root = chunk_tree.root();
 
-                metrics::DA_CHUNKS_ENCODED.inc_by(chunks.len() as u64);
-
-                // Save chunks to disk
-                if let Err(e) = state.data.save_chunks(step_num, &chunks) {
+                // Save chunks + KZG proofs + eval points to disk
+                if let Err(e) = state.data.save_chunks(step_num, &encoded.chunks) {
                     error!(error = %e, "Failed to save chunks");
+                }
+                for (i, (proof, eval_pt)) in encoded
+                    .kzg_proofs
+                    .iter()
+                    .zip(encoded.eval_points.iter())
+                    .enumerate()
+                {
+                    if let Err(e) = state.data.save_kzg_proof(step_num, i, proof) {
+                        error!(error = %e, chunk = i, "Failed to save KZG proof");
+                    }
+                    if let Err(e) = state.data.save_kzg_eval_point(step_num, i, eval_pt) {
+                        error!(error = %e, chunk = i, "Failed to save eval point");
+                    }
                 }
 
                 let record = StepRecord {
@@ -131,9 +187,11 @@ async fn step_loop(state: Arc<AppState>) {
                     blobs: blobs.clone(),
                     created_at: now(),
                     da_chunk_root: Some(hex::encode(chunk_root)),
-                    da_total_chunks: Some(chunks.len()),
-                    da_data_chunks: Some(erasure::DATA_SHARDS),
+                    da_total_chunks: Some(encoded.n_total),
+                    da_data_chunks: Some(encoded.n_data),
                     da_original_len: Some(original_len),
+                    kzg_commitment_hex: Some(hex::encode(&encoded.commitment)),
+                    kzg_vk_hex: Some(hex::encode(&encoded.vk)),
                 };
 
                 // Atomic persist: chain state + step record in one sled batch
@@ -145,7 +203,7 @@ async fn step_loop(state: Arc<AppState>) {
                 info!(
                     step = prover.step_count,
                     blobs = blobs.len(),
-                    da_chunks = chunks.len(),
+                    da_chunks = encoded.n_total,
                     "Step complete"
                 );
             }

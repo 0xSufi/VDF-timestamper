@@ -32,6 +32,10 @@ pub struct StepRecord {
     pub da_data_chunks: Option<usize>,
     #[serde(default)]
     pub da_original_len: Option<usize>,
+    #[serde(default)]
+    pub kzg_commitment_hex: Option<String>,
+    #[serde(default)]
+    pub kzg_vk_hex: Option<String>,
 }
 
 // -- API request/response types --
@@ -103,6 +107,14 @@ pub struct ChunkResponse {
     pub data_hex: String,
     pub merkle_proof: MerkleProofResponse,
     pub chunk_merkle_root: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kzg_proof_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kzg_eval_point_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kzg_commitment_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kzg_vk_hex: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

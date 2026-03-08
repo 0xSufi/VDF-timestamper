@@ -20,6 +20,7 @@ pub struct AppState {
     pub step_records: Mutex<Vec<StepRecord>>,
     pub data: DataDir,
     pub rate_limiter: RateLimiter,
+    pub kzg_params: crate::kzg_da::KzgParams,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -107,7 +108,10 @@ async fn reveal_blob(
         return Json(RevealResponse {
             valid: false,
             plaintext: None,
-            message: format!("blob index {} not found in step {}", req.blob_index, req.step_number),
+            message: format!(
+                "blob index {} not found in step {}",
+                req.blob_index, req.step_number
+            ),
         });
     };
     if !blob.encrypted {
@@ -121,37 +125,45 @@ async fn reveal_blob(
     // Decode key, nonce, ciphertext
     let key: [u8; 32] = match hex::decode(&req.key_hex) {
         Ok(k) if k.len() == 32 => k.try_into().unwrap(),
-        _ => return Json(RevealResponse {
-            valid: false,
-            plaintext: None,
-            message: "invalid key (expected 32 bytes hex)".into(),
-        }),
+        _ => {
+            return Json(RevealResponse {
+                valid: false,
+                plaintext: None,
+                message: "invalid key (expected 32 bytes hex)".into(),
+            })
+        }
     };
     let nonce: [u8; 12] = match blob.nonce_hex.as_deref().and_then(|n| hex::decode(n).ok()) {
         Some(n) if n.len() == 12 => n.try_into().unwrap(),
-        _ => return Json(RevealResponse {
-            valid: false,
-            plaintext: None,
-            message: "missing or invalid nonce".into(),
-        }),
+        _ => {
+            return Json(RevealResponse {
+                valid: false,
+                plaintext: None,
+                message: "missing or invalid nonce".into(),
+            })
+        }
     };
     let ciphertext = match hex::decode(&blob.data) {
         Ok(ct) => ct,
-        Err(_) => return Json(RevealResponse {
-            valid: false,
-            plaintext: None,
-            message: "failed to decode ciphertext".into(),
-        }),
+        Err(_) => {
+            return Json(RevealResponse {
+                valid: false,
+                plaintext: None,
+                message: "failed to decode ciphertext".into(),
+            })
+        }
     };
 
     // Decrypt
     let plaintext_bytes = match crate::crypto::decrypt(&key, &nonce, &ciphertext) {
         Ok(pt) => pt,
-        Err(e) => return Json(RevealResponse {
-            valid: false,
-            plaintext: None,
-            message: e,
-        }),
+        Err(e) => {
+            return Json(RevealResponse {
+                valid: false,
+                plaintext: None,
+                message: e,
+            })
+        }
     };
     let plaintext = String::from_utf8_lossy(&plaintext_bytes).to_string();
 
@@ -167,19 +179,24 @@ async fn reveal_blob(
         return Json(RevealResponse {
             valid: false,
             plaintext: Some(plaintext),
-            message: "commitment mismatch — decrypted plaintext doesn't match submitted commitment".into(),
+            message: "commitment mismatch - decrypted plaintext doesn't match submitted commitment"
+                .into(),
         });
     }
 
     // Persist the reveal
-    if let Err(e) = state.data.save_reveal(req.step_number, req.blob_index, &req.key_hex, &plaintext) {
+    if let Err(e) =
+        state
+            .data
+            .save_reveal(req.step_number, req.blob_index, &req.key_hex, &plaintext)
+    {
         tracing::error!(error = %e, "Failed to save reveal");
     }
 
     Json(RevealResponse {
         valid: true,
         plaintext: Some(plaintext),
-        message: "reveal verified — plaintext matches commitment".into(),
+        message: "reveal verified - plaintext matches commitment".into(),
     })
 }
 
@@ -189,7 +206,10 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
     let recs = state.step_records.lock().await;
     let now_ts = now();
     let total_blobs: usize = recs.iter().map(|r| r.blobs.len()).sum();
-    let latest_step_ts = recs.last().map(|r| r.created_at).unwrap_or(prover.genesis_timestamp);
+    let latest_step_ts = recs
+        .last()
+        .map(|r| r.created_at)
+        .unwrap_or(prover.genesis_timestamp);
     Json(StatusResponse {
         current_step: prover.step_count,
         pending_blobs: q.len(),
@@ -248,7 +268,9 @@ async fn get_chunk(
         None => return Json(Err("no DA data for this step".into())),
     };
     if index >= total {
-        return Json(Err(format!("chunk index {index} out of range (total {total})")));
+        return Json(Err(format!(
+            "chunk index {index} out of range (total {total})"
+        )));
     }
     let chunk_root = rec.da_chunk_root.clone().unwrap_or_default();
 
@@ -265,6 +287,12 @@ async fn get_chunk(
     let tree = merkle::MerkleTree::build(&chunk_hashes);
     let proof = tree.proof(index);
 
+    // Load KZG proof + eval point if available
+    let kzg_proof_hex = state.data.load_kzg_proof(n, index).map(hex::encode);
+    let kzg_eval_point_hex = state.data.load_kzg_eval_point(n, index).map(hex::encode);
+    let kzg_commitment_hex = rec.kzg_commitment_hex.clone();
+    let kzg_vk_hex = rec.kzg_vk_hex.clone();
+
     Json(Ok(ChunkResponse {
         step_number: n,
         chunk_index: index,
@@ -275,6 +303,10 @@ async fn get_chunk(
             siblings_hex: proof.siblings.iter().map(hex::encode).collect(),
         },
         chunk_merkle_root: chunk_root,
+        kzg_proof_hex,
+        kzg_eval_point_hex,
+        kzg_commitment_hex,
+        kzg_vk_hex,
     }))
 }
 

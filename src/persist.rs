@@ -109,6 +109,30 @@ impl DataDir {
         Some(chunks)
     }
 
+    pub fn save_kzg_proof(&self, step: usize, index: usize, proof: &[u8]) -> Result<(), String> {
+        let dir = self.chunks_dir(step);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{index}.kzg"));
+        fs::write(&path, proof).map_err(|e| e.to_string())
+    }
+
+    pub fn load_kzg_proof(&self, step: usize, index: usize) -> Option<Vec<u8>> {
+        let path = self.chunks_dir(step).join(format!("{index}.kzg"));
+        fs::read(path).ok()
+    }
+
+    pub fn save_kzg_eval_point(&self, step: usize, index: usize, pt: &[u8]) -> Result<(), String> {
+        let dir = self.chunks_dir(step);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join(format!("{index}.eval"));
+        fs::write(&path, pt).map_err(|e| e.to_string())
+    }
+
+    pub fn load_kzg_eval_point(&self, step: usize, index: usize) -> Option<Vec<u8>> {
+        let path = self.chunks_dir(step).join(format!("{index}.eval"));
+        fs::read(path).ok()
+    }
+
     fn reveal_path(&self, step: usize, blob_index: usize) -> PathBuf {
         self.base
             .join("reveals")
@@ -199,6 +223,8 @@ mod tests {
             da_total_chunks: None,
             da_data_chunks: None,
             da_original_len: None,
+            kzg_commitment_hex: None,
+            kzg_vk_hex: None,
         };
         dd.save_step_atomic(&state, &record).unwrap();
 
@@ -232,6 +258,8 @@ mod tests {
                 da_total_chunks: None,
                 da_data_chunks: None,
                 da_original_len: None,
+                kzg_commitment_hex: None,
+                kzg_vk_hex: None,
             };
             dd.save_step_atomic(&state, &record).unwrap();
         }
