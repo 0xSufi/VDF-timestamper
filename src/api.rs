@@ -21,6 +21,8 @@ pub struct AppState {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/blob", post(submit_blob))
+        .route("/blob/encrypted", post(submit_encrypted_blob))
+        .route("/reveal", post(reveal_blob))
         .route("/status", get(get_status))
         .route("/step/{n}", get(get_step))
         .route("/verify", get(verify))
@@ -38,6 +40,9 @@ async fn submit_blob(
         sequencer_id: sub.sequencer_id,
         data: sub.data,
         received_at: now(),
+        encrypted: false,
+        nonce_hex: None,
+        commitment_hex: None,
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
@@ -45,6 +50,121 @@ async fn submit_blob(
     Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
+    })
+}
+
+async fn submit_encrypted_blob(
+    State(state): State<Arc<AppState>>,
+    Json(sub): Json<EncryptedBlobSubmission>,
+) -> Json<BlobResponse> {
+    // Server sees only opaque ciphertext — can't discriminate on content
+    let hash = hex::encode(merkle::sha256(sub.ciphertext_hex.as_bytes()));
+    let blob = Blob {
+        sequencer_id: sub.sequencer_id,
+        data: sub.ciphertext_hex,
+        received_at: now(),
+        encrypted: true,
+        nonce_hex: Some(sub.nonce_hex),
+        commitment_hex: Some(sub.commitment_hex),
+    };
+    let mut q = state.blob_queue.lock().await;
+    let pos = q.len();
+    q.push(blob);
+    Json(BlobResponse {
+        blob_hash: hash,
+        queue_position: pos,
+    })
+}
+
+async fn reveal_blob(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RevealRequest>,
+) -> Json<RevealResponse> {
+    let recs = state.step_records.lock().await;
+    let Some(rec) = recs.get(req.step_number) else {
+        return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: format!("step {} not found", req.step_number),
+        });
+    };
+    let Some(blob) = rec.blobs.get(req.blob_index) else {
+        return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: format!("blob index {} not found in step {}", req.blob_index, req.step_number),
+        });
+    };
+    if !blob.encrypted {
+        return Json(RevealResponse {
+            valid: false,
+            plaintext: Some(blob.data.clone()),
+            message: "blob is not encrypted".into(),
+        });
+    }
+
+    // Decode key, nonce, ciphertext
+    let key: [u8; 32] = match hex::decode(&req.key_hex) {
+        Ok(k) if k.len() == 32 => k.try_into().unwrap(),
+        _ => return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: "invalid key (expected 32 bytes hex)".into(),
+        }),
+    };
+    let nonce: [u8; 12] = match blob.nonce_hex.as_deref().and_then(|n| hex::decode(n).ok()) {
+        Some(n) if n.len() == 12 => n.try_into().unwrap(),
+        _ => return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: "missing or invalid nonce".into(),
+        }),
+    };
+    let ciphertext = match hex::decode(&blob.data) {
+        Ok(ct) => ct,
+        Err(_) => return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: "failed to decode ciphertext".into(),
+        }),
+    };
+
+    // Decrypt
+    let plaintext_bytes = match crate::crypto::decrypt(&key, &nonce, &ciphertext) {
+        Ok(pt) => pt,
+        Err(e) => return Json(RevealResponse {
+            valid: false,
+            plaintext: None,
+            message: e,
+        }),
+    };
+    let plaintext = String::from_utf8_lossy(&plaintext_bytes).to_string();
+
+    // Verify commitment: SHA256(plaintext) must match
+    let computed_commitment = hex::encode(merkle::sha256(&plaintext_bytes));
+    let commitment_matches = blob
+        .commitment_hex
+        .as_deref()
+        .map(|c| c == computed_commitment)
+        .unwrap_or(false);
+
+    if !commitment_matches {
+        return Json(RevealResponse {
+            valid: false,
+            plaintext: Some(plaintext),
+            message: "commitment mismatch — decrypted plaintext doesn't match submitted commitment".into(),
+        });
+    }
+
+    // Persist the reveal
+    if let Err(e) = state.data.save_reveal(req.step_number, req.blob_index, &req.key_hex, &plaintext) {
+        eprintln!("Failed to save reveal: {e}");
+    }
+
+    Json(RevealResponse {
+        valid: true,
+        plaintext: Some(plaintext),
+        message: "reveal verified — plaintext matches commitment".into(),
     })
 }
 

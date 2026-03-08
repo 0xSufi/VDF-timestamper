@@ -83,6 +83,36 @@ impl DataDir {
         Some(chunks)
     }
 
+    fn reveal_path(&self, step: usize, blob_index: usize) -> PathBuf {
+        self.base.join("reveals").join(format!("{step}_{blob_index}.json"))
+    }
+
+    pub fn save_reveal(
+        &self,
+        step: usize,
+        blob_index: usize,
+        key_hex: &str,
+        plaintext: &str,
+    ) -> Result<(), String> {
+        let dir = self.base.join("reveals");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let data = serde_json::json!({
+            "key_hex": key_hex,
+            "plaintext": plaintext,
+        });
+        fs::write(self.reveal_path(step, blob_index), data.to_string())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn load_reveal(&self, step: usize, blob_index: usize) -> Option<(String, String)> {
+        let data = fs::read_to_string(self.reveal_path(step, blob_index)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+        Some((
+            v["key_hex"].as_str()?.to_string(),
+            v["plaintext"].as_str()?.to_string(),
+        ))
+    }
+
     pub fn load_step_records(&self) -> Vec<StepRecord> {
         let Ok(file) = fs::File::open(self.steps_path()) else {
             return vec![];

@@ -4,8 +4,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Blob {
     pub sequencer_id: String,
-    pub data: String,
+    pub data: String, // plaintext or ciphertext hex
     pub received_at: u64,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub nonce_hex: Option<String>,
+    #[serde(default)]
+    pub commitment_hex: Option<String>, // SHA256(plaintext) — proves content was fixed at submission
 }
 
 /// Record of a completed proof step.
@@ -64,6 +70,28 @@ pub struct StepResponse {
 pub struct VerifyResponse {
     pub valid: bool,
     pub steps_verified: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EncryptedBlobSubmission {
+    pub sequencer_id: String,
+    pub ciphertext_hex: String,
+    pub nonce_hex: String,
+    pub commitment_hex: String, // SHA256(plaintext)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevealRequest {
+    pub step_number: usize,
+    pub blob_index: usize,
+    pub key_hex: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RevealResponse {
+    pub valid: bool,
+    pub plaintext: Option<String>,
     pub message: String,
 }
 

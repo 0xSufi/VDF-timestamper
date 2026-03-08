@@ -1,5 +1,6 @@
 mod api;
 mod circuit;
+mod crypto;
 mod erasure;
 mod merkle;
 mod persist;
@@ -48,10 +49,12 @@ async fn main() {
 
     let addr = "0.0.0.0:3333";
     println!("Listening on {addr}");
-    println!("  POST /blob        — submit a blob");
-    println!("  GET  /status      — current state");
-    println!("  GET  /step/{{n}}    — step details");
-    println!("  GET  /verify      — verify proof chain");
+    println!("  POST /blob                — submit plaintext blob");
+    println!("  POST /blob/encrypted      — submit encrypted blob");
+    println!("  POST /reveal              — reveal encryption key");
+    println!("  GET  /status              — current state");
+    println!("  GET  /step/{{n}}            — step details");
+    println!("  GET  /verify              — verify proof chain");
     println!("  GET  /proof/export        — download compressed proof");
     println!("  GET  /step/{{n}}/chunk/{{i}} — DA chunk + merkle proof\n");
 

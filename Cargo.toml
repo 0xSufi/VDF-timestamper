@@ -25,3 +25,5 @@ reqwest = { version = "0.12", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 bincode = "1"
 reed-solomon-erasure = "6"
+aes-gcm = "0.10"
+rand = "0.8"
