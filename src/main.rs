@@ -6,8 +6,10 @@ mod merkle;
 mod metrics;
 mod persist;
 mod prover;
+mod rate_limit;
 mod types;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -45,6 +47,7 @@ async fn main() {
         blob_queue: Mutex::new(Vec::new()),
         step_records: Mutex::new(recovered_records),
         data: data.clone(),
+        rate_limiter: rate_limit::RateLimiter::new(100), // 100 blobs/minute per IP
     });
 
     // Background step loop
@@ -64,7 +67,12 @@ async fn main() {
     info!("  GET  /metrics             - prometheus metrics");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, api::router(state)).await.unwrap();
+    axum::serve(
+        listener,
+        api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }
 
 async fn step_loop(state: Arc<AppState>) {

@@ -1,14 +1,17 @@
 use axum::{
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
+    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::merkle;
 use crate::persist::DataDir;
 use crate::prover::ProverState;
+use crate::rate_limit::RateLimiter;
 use crate::types::*;
 
 pub struct AppState {
@@ -16,6 +19,7 @@ pub struct AppState {
     pub blob_queue: Mutex<Vec<Blob>>,
     pub step_records: Mutex<Vec<StepRecord>>,
     pub data: DataDir,
+    pub rate_limiter: RateLimiter,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -34,8 +38,12 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn submit_blob(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(sub): Json<BlobSubmission>,
-) -> Json<BlobResponse> {
+) -> Result<Json<BlobResponse>, StatusCode> {
+    if !state.rate_limiter.check(addr.ip()).await {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     let hash = hex::encode(merkle::sha256(sub.data.as_bytes()));
     let blob = Blob {
         sequencer_id: sub.sequencer_id,
@@ -49,16 +57,20 @@ async fn submit_blob(
     let pos = q.len();
     q.push(blob);
     crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-    Json(BlobResponse {
+    Ok(Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
-    })
+    }))
 }
 
 async fn submit_encrypted_blob(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(sub): Json<EncryptedBlobSubmission>,
-) -> Json<BlobResponse> {
+) -> Result<Json<BlobResponse>, StatusCode> {
+    if !state.rate_limiter.check(addr.ip()).await {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     // Server sees only opaque ciphertext — can't discriminate on content
     let hash = hex::encode(merkle::sha256(sub.ciphertext_hex.as_bytes()));
     let blob = Blob {
@@ -73,10 +85,10 @@ async fn submit_encrypted_blob(
     let pos = q.len();
     q.push(blob);
     crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-    Json(BlobResponse {
+    Ok(Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
-    })
+    }))
 }
 
 async fn reveal_blob(
@@ -189,7 +201,7 @@ async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> 
         chain_age_seconds: now_ts - prover.genesis_timestamp,
         genesis_timestamp: prover.genesis_timestamp,
         latest_step_timestamp: latest_step_ts,
-        vdf_iterations_total: (prover.step_count as u64) * (crate::prover::ITERS_PER_STEP as u64),
+        vdf_iterations_total: (prover.step_count as u64) * (prover.iters as u64),
     })
 }
 

@@ -24,8 +24,15 @@ type Circuit = TimestampCircuit<G1>;
 type CompSNARK = CompressedSNARK<E1, E2, Circuit, S1, S2>;
 type CompVK = VerifierKey<E1, E2, Circuit, S1, S2>;
 
-/// Number of MinRoot iterations per proof step.
-pub const ITERS_PER_STEP: usize = 1024;
+const DEFAULT_ITERS: usize = 1024;
+
+/// Read VDF iteration count from VDF_ITERS env var, or use default.
+fn configured_iters() -> usize {
+    std::env::var("VDF_ITERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_ITERS)
+}
 
 pub struct ProverState {
     pp: PublicParams<E1, E2, Circuit>,
@@ -35,12 +42,13 @@ pub struct ProverState {
     pub vdf_y: F1,
     z0: Vec<F1>,
     pub genesis_timestamp: u64,
+    pub iters: usize,
 }
 
 impl ProverState {
-    /// Generate public parameters (always needed, ~7s).
-    fn generate_pp() -> PublicParams<E1, E2, Circuit> {
-        info!(iters = ITERS_PER_STEP, "Generating public parameters");
+    /// Generate public parameters (always needed, ~7s at 1024 iters).
+    fn generate_pp(iters: usize) -> PublicParams<E1, E2, Circuit> {
+        info!(iters, "Generating public parameters");
         let start = Instant::now();
         let dummy = TimestampCircuit {
             seq: vec![
@@ -50,7 +58,7 @@ impl ProverState {
                     x_i_plus_1: F1::ZERO,
                     y_i_plus_1: F1::ZERO,
                 };
-                ITERS_PER_STEP
+                iters
             ],
             merkle_root: F1::ZERO,
         };
@@ -64,9 +72,11 @@ impl ProverState {
         pp
     }
 
-    /// Fresh start from genesis.
+    /// Fresh start from genesis. Reads VDF_ITERS env var for iteration count.
     pub fn setup() -> Self {
-        let pp = Self::generate_pp();
+        let iters = configured_iters();
+        info!(iters, "VDF iterations per step");
+        let pp = Self::generate_pp(iters);
         ProverState {
             pp,
             recursive_snark: None,
@@ -75,6 +85,7 @@ impl ProverState {
             vdf_y: F1::ONE,
             z0: vec![F1::ZERO, F1::ONE],
             genesis_timestamp: now(),
+            iters,
         }
     }
 
@@ -95,10 +106,11 @@ impl ProverState {
             return None;
         }
 
-        info!(steps = records.len(), "Rebuilding proof chain from disk");
+        let iters = state.iters_per_step;
+        info!(steps = records.len(), iters, "Rebuilding proof chain from disk");
         let start = Instant::now();
 
-        let pp = Self::generate_pp();
+        let pp = Self::generate_pp(iters);
         let mut prover = ProverState {
             pp,
             recursive_snark: None,
@@ -107,6 +119,7 @@ impl ProverState {
             vdf_y: F1::ONE,
             z0: vec![F1::ZERO, F1::ONE],
             genesis_timestamp: state.genesis_timestamp,
+            iters,
         };
 
         for (i, rec) in records.iter().enumerate() {
@@ -134,7 +147,7 @@ impl ProverState {
         let mr_field = bytes_to_field(merkle_root_bytes);
 
         let (_z0, iterations) =
-            VdfIteration::<G1>::compute(ITERS_PER_STEP, &self.vdf_x, &self.vdf_y, &mr_field);
+            VdfIteration::<G1>::compute(self.iters, &self.vdf_x, &self.vdf_y, &mr_field);
 
         let circuit = TimestampCircuit {
             seq: iterations.clone(),
@@ -164,7 +177,7 @@ impl ProverState {
         info!(
             step = self.step_count,
             elapsed = ?start.elapsed(),
-            iters = ITERS_PER_STEP,
+            iters = self.iters,
             "Step proved"
         );
         Ok(())
@@ -218,6 +231,7 @@ impl ProverState {
             step_count: self.step_count,
             vdf_x_hex: field_to_hex(&self.vdf_x),
             vdf_y_hex: field_to_hex(&self.vdf_y),
+            iters_per_step: self.iters,
         }
     }
 }

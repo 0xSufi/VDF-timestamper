@@ -11,6 +11,12 @@ pub struct ChainState {
     pub step_count: usize,
     pub vdf_x_hex: String,
     pub vdf_y_hex: String,
+    #[serde(default = "default_iters")]
+    pub iters_per_step: usize,
+}
+
+fn default_iters() -> usize {
+    1024
 }
 
 /// Persistence layer backed by sled (chain state + step records) and filesystem (chunks, reveals).
@@ -157,6 +163,7 @@ mod tests {
             step_count: 5,
             vdf_x_hex: "aa".into(),
             vdf_y_hex: "bb".into(),
+            iters_per_step: 1024,
         };
         dd.save_chain_state(&state).unwrap();
         let loaded = dd.load_chain_state().unwrap();
@@ -172,6 +179,7 @@ mod tests {
             step_count: 1,
             vdf_x_hex: "xx".into(),
             vdf_y_hex: "yy".into(),
+            iters_per_step: 1024,
         };
         let record = StepRecord {
             step_number: 0,
@@ -211,6 +219,7 @@ mod tests {
                 step_count: i + 1,
                 vdf_x_hex: format!("x{i}"),
                 vdf_y_hex: format!("y{i}"),
+                iters_per_step: 1024,
             };
             let record = StepRecord {
                 step_number: i,
