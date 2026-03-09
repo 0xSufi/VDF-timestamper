@@ -12,7 +12,7 @@ name = "sequencer"
 path = "src/bin/sequencer.rs"
 
 [dependencies]
-nova-snark = "0.60"
+nova-snark = { version = "0.60", features = ["test-utils"] }
 ff = "0.13"
 num-bigint = "0.4"
 sha2 = "0.10"

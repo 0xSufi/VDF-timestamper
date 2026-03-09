@@ -1,7 +1,7 @@
 use ff::{Field, PrimeField};
 use nova_snark::{
     nova::{CompressedSNARK, PublicParams, RecursiveSNARK, VerifierKey},
-    provider::{PallasEngine, VestaEngine},
+    provider::{Bn256EngineKZG, GrumpkinEngine},
     traits::{snark::RelaxedR1CSSNARKTrait, Engine},
 };
 use std::time::Instant;
@@ -11,12 +11,12 @@ use crate::circuit::{TimestampCircuit, VdfIteration};
 use crate::persist::{ChainState, DataDir};
 use crate::types::StepRecord;
 
-pub type E1 = PallasEngine;
-pub type E2 = VestaEngine;
-type EE1 = nova_snark::provider::ipa_pc::EvaluationEngine<E1>;
+pub type E1 = Bn256EngineKZG;
+pub type E2 = GrumpkinEngine;
+type EE1 = nova_snark::provider::mercury::EvaluationEngine<E1>;
 type EE2 = nova_snark::provider::ipa_pc::EvaluationEngine<E2>;
-type S1 = nova_snark::spartan::snark::RelaxedR1CSSNARK<E1, EE1>;
-type S2 = nova_snark::spartan::snark::RelaxedR1CSSNARK<E2, EE2>;
+type S1 = nova_snark::spartan::ppsnark::RelaxedR1CSSNARK<E1, EE1>;
+type S2 = nova_snark::spartan::ppsnark::RelaxedR1CSSNARK<E2, EE2>;
 
 pub type G1 = <E1 as Engine>::GE;
 pub type F1 = <E1 as Engine>::Scalar;
