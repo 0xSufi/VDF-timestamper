@@ -13,6 +13,51 @@ use std::time::Instant;
 
 use clap::Parser;
 
+/// Deterministic RNG seeded from CLI --seed parameter.
+/// Ensures reproducibility across runs.
+type SeededRng = rand::rngs::StdRng;
+
+/// Thread-local seeded RNG for use in test functions.
+/// Initialized in main() from the --seed argument.
+mod seeded {
+    use std::cell::RefCell;
+    use rand::SeedableRng;
+    use rand::RngCore;
+    use super::SeededRng;
+
+    thread_local! {
+        static RNG: RefCell<Option<SeededRng>> = RefCell::new(None);
+    }
+
+    pub fn init(seed: [u8; 32]) {
+        RNG.with(|r| *r.borrow_mut() = Some(SeededRng::from_seed(seed)));
+    }
+
+    pub fn fill_bytes(buf: &mut [u8]) {
+        RNG.with(|r| {
+            r.borrow_mut().as_mut().expect("seeded RNG not initialized").fill_bytes(buf)
+        });
+    }
+
+    pub fn generate_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        fill_bytes(&mut key);
+        key
+    }
+
+    pub fn generate_nonce() -> [u8; 12] {
+        let mut nonce = [0u8; 12];
+        fill_bytes(&mut nonce);
+        nonce
+    }
+
+    pub fn next_u64() -> u64 {
+        RNG.with(|r| {
+            r.borrow_mut().as_mut().expect("seeded RNG not initialized").next_u64()
+        })
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "formal_verify", about = "Empirical security validation suite for VDF timestamper")]
 struct Args {
@@ -1109,6 +1154,7 @@ mod theorem1 {
 // ============================================================================
 mod theorem2 {
     use super::report::*;
+    use super::seeded;
     use super::stats;
     use std::collections::HashSet;
     use std::time::Instant;
@@ -1150,14 +1196,24 @@ mod theorem2 {
         result
     }
 
+    /// Encrypt with seeded randomness for reproducibility.
+    fn seeded_encrypt(key: &[u8; 32], plaintext: &[u8]) -> (Vec<u8>, [u8; 12]) {
+        use aes_gcm::{aead::{Aead, KeyInit}, Aes256Gcm, Nonce};
+        let cipher = Aes256Gcm::new(key.into());
+        let nonce_bytes = seeded::generate_nonce();
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ciphertext = cipher.encrypt(nonce, plaintext).expect("encryption failed");
+        (ciphertext, nonce_bytes)
+    }
+
     fn test_byte_uniformity(n: usize) -> TestResult {
         let t0 = Instant::now();
         let mut counts = [0usize; 256];
 
         for i in 0..n {
-            let key = crypto::generate_key();
+            let key = seeded::generate_key();
             let msg = format!("message-{i}-for-uniformity-test-padding-to-fixed-len!!");
-            let (ct, _nonce) = crypto::encrypt(&key, msg.as_bytes());
+            let (ct, _nonce) = seeded_encrypt(&key, msg.as_bytes());
             for &b in &ct {
                 counts[b as usize] += 1;
             }
@@ -1184,7 +1240,7 @@ mod theorem2 {
 
     fn test_length_invariance(n: usize) -> TestResult {
         let t0 = Instant::now();
-        let key = crypto::generate_key();
+        let key = seeded::generate_key();
         let mut pass = true;
         let msg_len = 64;
         let mut expected_ct_len = None;
@@ -1192,7 +1248,7 @@ mod theorem2 {
         for i in 0..n {
             // Same-length messages with different content
             let msg: Vec<u8> = (0..msg_len).map(|j| ((i * 7 + j) % 256) as u8).collect();
-            let (ct, _) = crypto::encrypt(&key, &msg);
+            let (ct, _) = seeded_encrypt(&key, &msg);
             match expected_ct_len {
                 None => expected_ct_len = Some(ct.len()),
                 Some(elen) => {
@@ -1262,12 +1318,12 @@ mod theorem2 {
 
     fn test_nonce_uniqueness(n: usize) -> TestResult {
         let t0 = Instant::now();
-        let key = crypto::generate_key();
+        let key = seeded::generate_key();
         let mut nonces = HashSet::new();
 
         for i in 0..n {
             let msg = format!("msg-{i}");
-            let (_, nonce) = crypto::encrypt(&key, msg.as_bytes());
+            let (_, nonce) = seeded_encrypt(&key, msg.as_bytes());
             nonces.insert(nonce);
         }
 
@@ -1291,8 +1347,8 @@ mod theorem2 {
         let mut counts = [0usize; 256];
 
         for _ in 0..n {
-            let key = crypto::generate_key();
-            let (ct, _) = crypto::encrypt(&key, plaintext);
+            let key = seeded::generate_key();
+            let (ct, _) = seeded_encrypt(&key, plaintext);
             for &b in &ct {
                 counts[b as usize] += 1;
             }
@@ -1322,9 +1378,9 @@ mod theorem2 {
         let mut pass_count = 0usize;
 
         for _ in 0..n {
-            let key = crypto::generate_key();
-            let wrong_key = crypto::generate_key();
-            let (ct, nonce) = crypto::encrypt(&key, b"secret data for wrong-key test");
+            let key = seeded::generate_key();
+            let wrong_key = seeded::generate_key();
+            let (ct, nonce) = seeded_encrypt(&key, b"secret data for wrong-key test");
             if crypto::decrypt(&wrong_key, &nonce, &ct).is_err() {
                 pass_count += 1;
             }
@@ -1347,8 +1403,8 @@ mod theorem2 {
 
     fn test_bitflip_detected() -> TestResult {
         let t0 = Instant::now();
-        let key = crypto::generate_key();
-        let (ct, nonce) = crypto::encrypt(&key, b"bitflip detection test message for AEAD auth");
+        let key = seeded::generate_key();
+        let (ct, nonce) = seeded_encrypt(&key, b"bitflip detection test message for AEAD auth");
 
         let n = ct.len() * 8;
         let mut detected = 0usize;
@@ -2314,6 +2370,7 @@ mod theorem6 {
     use super::report::*;
     use std::time::Instant;
 
+    use super::seeded;
     use vdf_timestamper::erasure::{self, DATA_SHARDS, TOTAL_SHARDS};
     use vdf_timestamper::merkle::{self, MerkleTree};
     use vdf_timestamper::prover;
@@ -2362,16 +2419,13 @@ mod theorem6 {
             let data = format!("single-source-reconstruction-test-{i}-extra-padding-here!!");
             let chunks = erasure::encode(data.as_bytes());
 
-            // All chunks from 1 honest node. Pick random DATA_SHARDS chunks.
-            // Use deterministic selection based on i
+            // All chunks from 1 honest node. Pick DATA_SHARDS chunks via seeded RNG.
             let mut selected: Vec<usize> = Vec::new();
-            let mut j = i;
             while selected.len() < DATA_SHARDS {
-                let idx = j % TOTAL_SHARDS;
+                let idx = (seeded::next_u64() as usize) % TOTAL_SHARDS;
                 if !selected.contains(&idx) {
                     selected.push(idx);
                 }
-                j += 7; // Step by prime to cover all indices
             }
 
             let mut shards: Vec<Option<Vec<u8>>> =
@@ -2559,6 +2613,15 @@ mod theorem6 {
 // ============================================================================
 fn main() {
     let args = Args::parse();
+
+    // Initialize seeded RNG for reproducibility
+    let seed_bytes: [u8; 32] = {
+        let hex_str = &args.seed;
+        let decoded = hex::decode(hex_str).expect("--seed must be valid hex (64 chars = 32 bytes)");
+        assert_eq!(decoded.len(), 32, "--seed must be exactly 64 hex characters (32 bytes)");
+        decoded.try_into().unwrap()
+    };
+    seeded::init(seed_bytes);
 
     // Set VDF iterations for smaller/faster circuits in tests
     std::env::set_var("VDF_ITERS", args.vdf_iters.to_string());
