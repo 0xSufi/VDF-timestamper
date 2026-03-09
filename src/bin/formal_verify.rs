@@ -1,8 +1,11 @@
-//! Formal Verification Suite for VDF Timestamper
+//! Empirical Security Validation Suite for VDF Timestamper
 //!
-//! States 6 theorems about the system's security properties and proves them
-//! through empirical testing, statistical analysis, and negative testing.
-//! All tests are reproducible and output structured reports.
+//! Validates 6 security properties of the VDF timestamper through empirical
+//! testing, statistical analysis, negative testing, and exhaustive enumeration.
+//! Results are evidence for security claims under stated hardness assumptions,
+//! not formal mathematical proofs.
+//!
+//! All tests are deterministically reproducible via the --seed flag.
 
 #![allow(dead_code)]
 
@@ -11,7 +14,7 @@ use std::time::Instant;
 use clap::Parser;
 
 #[derive(Parser)]
-#[command(name = "formal_verify", about = "Formal verification suite for VDF timestamper")]
+#[command(name = "formal_verify", about = "Empirical security validation suite for VDF timestamper")]
 struct Args {
     /// Number of trials per test (default: 1000)
     #[arg(long, default_value = "1000")]
@@ -59,10 +62,10 @@ mod report {
     }
 
     #[derive(Debug, Clone, Serialize)]
-    pub struct TheoremResult {
+    pub struct PropertyResult {
         pub id: String,
         pub title: String,
-        pub formal_statement: String,
+        pub claim: String,
         pub hardness_assumption: String,
         pub references: Vec<String>,
         pub tests: Vec<TestResult>,
@@ -76,7 +79,7 @@ mod report {
         pub seed: String,
         pub system_info: SystemInfo,
         pub warnings: Vec<String>,
-        pub theorems: Vec<TheoremResult>,
+        pub properties: Vec<PropertyResult>,
         pub overall_verdict: Verdict,
         pub total_trials: usize,
         pub total_duration_secs: f64,
@@ -88,7 +91,7 @@ mod report {
         pub arch: String,
     }
 
-    impl TheoremResult {
+    impl PropertyResult {
         pub fn compute_verdict(&mut self) {
             self.verdict = if self.tests.iter().all(|t| t.verdict == Verdict::PASS) {
                 Verdict::PASS
@@ -108,7 +111,7 @@ mod report {
     pub fn print_report(report: &VerificationReport) {
         println!();
         println!("{BOLD}══════════════════════════════════════════════════════════════════════{RST}");
-        println!("{BOLD}  VDF TIMESTAMPER — FORMAL VERIFICATION REPORT{RST}");
+        println!("{BOLD}  VDF TIMESTAMPER — EMPIRICAL SECURITY VALIDATION REPORT{RST}");
         println!("{BOLD}══════════════════════════════════════════════════════════════════════{RST}");
         println!();
         println!("  {DIM}Timestamp: {}{RST}", report.timestamp);
@@ -122,17 +125,17 @@ mod report {
             println!();
         }
 
-        for thm in &report.theorems {
-            let v = match thm.verdict {
+        for prop in &report.properties {
+            let v = match prop.verdict {
                 Verdict::PASS => format!("{GREEN}PASS{RST}"),
                 Verdict::FAIL => format!("{RED}FAIL{RST}"),
             };
-            println!("{BOLD}{} — {}{RST}  [{}]", thm.id, thm.title, v);
-            println!("  {DIM}{}{RST}", thm.formal_statement);
-            println!("  {DIM}Hardness: {}{RST}", thm.hardness_assumption);
+            println!("{BOLD}{} — {}{RST}  [{}]", prop.id, prop.title, v);
+            println!("  {DIM}Claim: {}{RST}", prop.claim);
+            println!("  {DIM}Hardness: {}{RST}", prop.hardness_assumption);
             println!();
 
-            for t in &thm.tests {
+            for t in &prop.tests {
                 let tv = match t.verdict {
                     Verdict::PASS => format!("{GREEN}PASS{RST}"),
                     Verdict::FAIL => format!("{RED}FAIL{RST}"),
@@ -762,13 +765,13 @@ mod theorem1 {
     use vdf_timestamper::merkle;
     use vdf_timestamper::prover::{self, F1, G1};
 
-    /// T1: No adversary can reorder, insert, or backdate blobs in the VDF chain.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P1: No adversary can reorder, insert, or backdate blobs in the VDF chain.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T1".into(),
+        let mut result = PropertyResult {
+            id: "P1".into(),
             title: "Ordering Integrity".into(),
-            formal_statement:
+            claim:
                 "No adversary can reorder, insert, or backdate blobs in the VDF chain."
                     .into(),
             hardness_assumption: "DLP on BN254 + KEA (Nova soundness) + SHA-256 CR + MinRoot bijectivity".into(),
@@ -1113,13 +1116,13 @@ mod theorem2 {
     use vdf_timestamper::crypto;
     use vdf_timestamper::merkle;
 
-    /// T2: Server receiving tlock/AES-GCM encrypted blobs cannot distinguish by content.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P2: Server receiving AES-GCM encrypted blobs cannot distinguish by content.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T2".into(),
+        let mut result = PropertyResult {
+            id: "P2".into(),
             title: "Content-Blind Censorship Resistance".into(),
-            formal_statement:
+            claim:
                 "Server receiving tlock/AES-GCM encrypted blobs cannot distinguish them by content."
                     .into(),
             hardness_assumption: "IND-CPA of AES-256 + IND-CPA of BF-IBE + preimage resistance of SHA-256".into(),
@@ -1423,13 +1426,13 @@ mod theorem3 {
     use vdf_timestamper::merkle;
     use vdf_timestamper::prover::{self, F1, G1};
 
-    /// T3: VDF proves elapsed sequential computation — no parallel speedup.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P3: VDF proves elapsed sequential computation — no parallel speedup.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T3".into(),
+        let mut result = PropertyResult {
+            id: "P3".into(),
             title: "Provable Lateness".into(),
-            formal_statement:
+            claim:
                 "VDF proves elapsed sequential computation — no parallel speedup possible."
                     .into(),
             hardness_assumption:
@@ -1645,13 +1648,13 @@ mod theorem4 {
     use vdf_timestamper::kzg_da::{self, KzgParams};
     use vdf_timestamper::merkle::{self, MerkleTree};
 
-    /// T4: KZG + RS guarantee data recoverability from any 8/16 chunks.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P4: KZG + RS guarantee data recoverability from any 8/16 chunks.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T4".into(),
+        let mut result = PropertyResult {
+            id: "P4".into(),
             title: "Data Availability".into(),
-            formal_statement:
+            claim:
                 "KZG commitments + RS erasure coding guarantee data recoverability from any 8/16 chunks."
                     .into(),
             hardness_assumption:
@@ -2126,13 +2129,13 @@ mod theorem5 {
     use vdf_timestamper::merkle;
     use vdf_timestamper::prover::{F1, G1};
 
-    /// T5: Server cannot serve different data to different clients for the same step.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P5: Server cannot serve different data to different clients for the same step.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T5".into(),
+        let mut result = PropertyResult {
+            id: "P5".into(),
             title: "Non-Equivocation".into(),
-            formal_statement:
+            claim:
                 "Server cannot serve different data to different clients for the same step."
                     .into(),
             hardness_assumption:
@@ -2315,13 +2318,13 @@ mod theorem6 {
     use vdf_timestamper::merkle::{self, MerkleTree};
     use vdf_timestamper::prover;
 
-    /// T6: System works with just 1 honest node.
-    pub fn run(trials: usize, _verbose: bool) -> TheoremResult {
+    /// P6: System works with just 1 honest node.
+    pub fn run(trials: usize, _verbose: bool) -> PropertyResult {
         let t0 = Instant::now();
-        let mut result = TheoremResult {
-            id: "T6".into(),
+        let mut result = PropertyResult {
+            id: "P6".into(),
             title: "1-of-N Honest Node Sufficiency".into(),
-            formal_statement:
+            claim:
                 "System works with just 1 honest node. Nova proof is self-verifying."
                     .into(),
             hardness_assumption:
@@ -2588,38 +2591,38 @@ fn main() {
     }
     println!();
 
-    // Run all 6 theorems
-    println!("\x1b[1m[T1] Ordering Integrity\x1b[0m");
-    let t1 = theorem1::run(args.trials, args.verbose);
-    print_theorem_status(&t1);
+    // Run all 6 security properties
+    println!("\x1b[1m[P1] Ordering Integrity\x1b[0m");
+    let p1 = theorem1::run(args.trials, args.verbose);
+    print_property_status(&p1);
 
-    println!("\x1b[1m[T2] Censorship Resistance\x1b[0m");
-    let t2 = theorem2::run(args.trials, args.verbose);
-    print_theorem_status(&t2);
+    println!("\x1b[1m[P2] Censorship Resistance\x1b[0m");
+    let p2 = theorem2::run(args.trials, args.verbose);
+    print_property_status(&p2);
 
-    println!("\x1b[1m[T3] Provable Lateness\x1b[0m");
-    let t3 = theorem3::run(args.trials, args.verbose);
-    print_theorem_status(&t3);
+    println!("\x1b[1m[P3] Provable Lateness\x1b[0m");
+    let p3 = theorem3::run(args.trials, args.verbose);
+    print_property_status(&p3);
 
-    println!("\x1b[1m[T4] Data Availability\x1b[0m");
-    let t4 = theorem4::run(args.trials, args.verbose);
-    print_theorem_status(&t4);
+    println!("\x1b[1m[P4] Data Availability\x1b[0m");
+    let p4 = theorem4::run(args.trials, args.verbose);
+    print_property_status(&p4);
 
-    println!("\x1b[1m[T5] Non-Equivocation\x1b[0m");
-    let t5 = theorem5::run(args.trials, args.verbose);
-    print_theorem_status(&t5);
+    println!("\x1b[1m[P5] Non-Equivocation\x1b[0m");
+    let p5 = theorem5::run(args.trials, args.verbose);
+    print_property_status(&p5);
 
-    println!("\x1b[1m[T6] 1-of-N Honest Node\x1b[0m");
-    let t6 = theorem6::run(args.trials, args.verbose);
-    print_theorem_status(&t6);
+    println!("\x1b[1m[P6] 1-of-N Honest Node\x1b[0m");
+    let p6 = theorem6::run(args.trials, args.verbose);
+    print_property_status(&p6);
 
-    let theorems = vec![t1, t2, t3, t4, t5, t6];
-    let total_trials: usize = theorems
+    let properties = vec![p1, p2, p3, p4, p5, p6];
+    let total_trials: usize = properties
         .iter()
         .flat_map(|t| t.tests.iter())
         .map(|t| t.trials)
         .sum();
-    let overall_verdict = if theorems.iter().all(|t| t.verdict == report::Verdict::PASS) {
+    let overall_verdict = if properties.iter().all(|p| p.verdict == report::Verdict::PASS) {
         report::Verdict::PASS
     } else {
         report::Verdict::FAIL
@@ -2635,7 +2638,7 @@ fn main() {
             arch: std::env::consts::ARCH.into(),
         },
         warnings,
-        theorems,
+        properties,
         overall_verdict,
         total_trials,
         total_duration_secs: total_duration.as_secs_f64(),
@@ -2649,16 +2652,16 @@ fn main() {
     }
 }
 
-fn print_theorem_status(t: &report::TheoremResult) {
-    let v = match t.verdict {
+fn print_property_status(p: &report::PropertyResult) {
+    let v = match p.verdict {
         report::Verdict::PASS => "\x1b[32mPASS\x1b[0m",
         report::Verdict::FAIL => "\x1b[31mFAIL\x1b[0m",
     };
     println!(
         "  [{v}] {}/{} tests passed ({:.1}s)\n",
-        t.tests.iter().filter(|t| t.verdict == report::Verdict::PASS).count(),
-        t.tests.len(),
-        t.duration_ms as f64 / 1000.0,
+        p.tests.iter().filter(|t| t.verdict == report::Verdict::PASS).count(),
+        p.tests.len(),
+        p.duration_ms as f64 / 1000.0,
     );
 }
 
