@@ -807,7 +807,7 @@ mod theorem1 {
     use super::report::*;
     use std::time::Instant;
 
-    use ff::Field;
+    use ff::{Field, PrimeField};
     use vdf_timestamper::circuit::VdfIteration;
     use vdf_timestamper::merkle;
     use vdf_timestamper::prover::{self, F1, G1};
@@ -846,7 +846,7 @@ mod theorem1 {
         // Test 5: Modified blob Merkle rejection
         result.tests.push(test_modified_blob_rejection((trials / 10).max(5)));
 
-        // Test 6: Forged proof rejection (Nova)
+        // Test 6: Forged proof rejection (Nova) — multiple corruption positions
         result.tests.push(test_forged_proof_rejection());
 
         // Test 7: Wrong step count rejection (Nova)
@@ -1060,7 +1060,7 @@ mod theorem1 {
     fn test_forged_proof_rejection() -> TestResult {
         let t0 = Instant::now();
 
-        // Build a valid proof chain (3 steps) then corrupt it
+        // Build a valid proof chain (3 steps) then corrupt at multiple positions
         let mut prover = prover::ProverState::setup();
         let roots: Vec<[u8; 32]> = (0..3).map(|i| merkle::sha256(&[i as u8])).collect();
         for root in &roots {
@@ -1083,24 +1083,41 @@ mod theorem1 {
             };
         }
 
-        // Corrupt 1 byte in proof → should fail
-        let mut bad_proof = proof_bytes.clone();
-        bad_proof[100] ^= 0xFF;
-        let rejected = prover::verify_compressed(&bad_proof, &vk_bytes, 3).is_err();
+        // Corrupt at multiple positions spread across the proof
+        let positions: Vec<usize> = {
+            let len = proof_bytes.len();
+            let mut pos = vec![0, len / 4, len / 2, 3 * len / 4, len - 1];
+            // Add 95 more evenly-spaced positions for 100 total
+            for i in 5..100 {
+                pos.push(i * len / 100);
+            }
+            pos.sort();
+            pos.dedup();
+            pos.into_iter().filter(|&p| p < len).collect()
+        };
+
+        let n = positions.len();
+        let mut rejected_count = 0;
+        for &pos in &positions {
+            let mut bad_proof = proof_bytes.clone();
+            bad_proof[pos] ^= 0xFF;
+            if prover::verify_compressed(&bad_proof, &vk_bytes, 3).is_err() {
+                rejected_count += 1;
+            }
+        }
 
         TestResult {
-            name: "Forged proof rejection".into(),
+            name: "Forged proof rejection (multi-position)".into(),
             test_type: "negative".into(),
-            trials: 1,
-            successes: if rejected { 1 } else { 0 },
-            verdict: if rejected {
+            trials: n,
+            successes: rejected_count,
+            verdict: if rejected_count == n {
                 Verdict::PASS
             } else {
                 Verdict::FAIL
             },
             detail: format!(
-                "Corrupted proof byte → verify {}",
-                if rejected { "REJECTED (correct)" } else { "ACCEPTED (WRONG)" }
+                "{rejected_count}/{n} corruption positions correctly rejected"
             ),
             duration_ms: format_duration(t0.elapsed()),
         }
@@ -1144,9 +1161,9 @@ mod theorem1 {
     }
 
     fn field_from_bytes(hash: &[u8; 32]) -> F1 {
-        // Convert lower 128 bits to field element (same as prover::bytes_to_field)
-        let lo = u64::from_le_bytes(hash[..8].try_into().unwrap());
-        F1::from(lo)
+        // Convert lower 128 bits to field element (matches prover::bytes_to_field)
+        let lo = u128::from_le_bytes(hash[..16].try_into().unwrap());
+        F1::from_u128(lo)
     }
 }
 
@@ -1939,6 +1956,7 @@ mod theorem4 {
         let t0 = Instant::now();
         let params = KzgParams::setup();
         let mut pass_count = 0usize;
+        let mut fail_count = 0usize;
 
         for i in 0..n {
             let data = format!("cross-component-integration-test-{i}-with-extra-padding-data!!!");
@@ -1955,16 +1973,17 @@ mod theorem4 {
             }
             let recovered = match erasure::reconstruct(&mut shards, data_bytes.len()) {
                 Ok(r) => r,
-                Err(_) => continue,
+                Err(_) => { fail_count += 1; continue; },
             };
             if recovered != data_bytes {
+                fail_count += 1;
                 continue;
             }
 
             // Step 3: KZG encode
             let encoded = match params.encode(data_bytes) {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(_) => { fail_count += 1; continue; },
             };
 
             // Step 4: Verify all KZG proofs
@@ -2005,7 +2024,7 @@ mod theorem4 {
             } else {
                 Verdict::FAIL
             },
-            detail: format!("{pass_count}/{n}: RS→reconstruct→KZG→verify pipeline OK"),
+            detail: format!("{pass_count}/{n} OK, {fail_count} component failures: RS→reconstruct→KZG→verify pipeline"),
             duration_ms: format_duration(t0.elapsed()),
         }
     }
@@ -2163,7 +2182,7 @@ mod theorem5 {
     use std::collections::HashSet;
     use std::time::Instant;
 
-    use ff::Field;
+    use ff::{Field, PrimeField};
     use vdf_timestamper::circuit::VdfIteration;
     use vdf_timestamper::merkle;
     use vdf_timestamper::prover::{F1, G1};
@@ -2191,7 +2210,7 @@ mod theorem5 {
             .tests
             .push(test_different_roots_different_states(trials));
         result.tests.push(test_merkle_root_uniqueness(trials));
-        result.tests.push(test_equivocation_attempt());
+        result.tests.push(test_equivocation_attempt((trials / 10).max(10)));
 
         result.compute_verdict();
         result.duration_ms = format_duration(t0.elapsed());
@@ -2239,15 +2258,15 @@ mod theorem5 {
         let x0 = F1::ZERO;
         let y0 = F1::ONE;
 
-        let mut outputs = HashSet::new();
+        let mut outputs: HashSet<[u8; 32]> = HashSet::new();
         let mut all_distinct = true;
 
         for i in 0..n {
             let mr = F1::from(i as u64);
             let (_, seq) = VdfIteration::<G1>::compute(iters, &x0, &y0, &mr);
             let last = seq.last().unwrap();
-            // Use y output (which absorbs merkle root) as the distinguishing value
-            let y_bytes = format!("{:?}", last.y_i_plus_1);
+            // Use canonical byte repr of y (which absorbs merkle root)
+            let y_bytes: [u8; 32] = last.y_i_plus_1.to_repr().as_ref().try_into().unwrap();
             if !outputs.insert(y_bytes) {
                 all_distinct = false;
                 break;
@@ -2300,46 +2319,42 @@ mod theorem5 {
         }
     }
 
-    fn test_equivocation_attempt() -> TestResult {
+    fn test_equivocation_attempt(n: usize) -> TestResult {
         let t0 = Instant::now();
         let iters = 16;
-
-        // Two chains diverge at step 1: different merkle roots
         let x0 = F1::ZERO;
         let y0 = F1::ONE;
+        let mut pass_count = 0usize;
 
-        // Chain A
-        let mr_a = F1::from(1000u64);
-        let (_, seq_a) = VdfIteration::<G1>::compute(iters, &x0, &y0, &mr_a);
-        let last_a = seq_a.last().unwrap();
+        for i in 0..n {
+            // Two chains diverge: same starting point, different merkle roots
+            let mr_a = F1::from(i as u64 * 2);
+            let mr_b = F1::from(i as u64 * 2 + 1);
 
-        // Chain B (same starting point, different merkle root)
-        let mr_b = F1::from(2000u64);
-        let (_, seq_b) = VdfIteration::<G1>::compute(iters, &x0, &y0, &mr_b);
-        let last_b = seq_b.last().unwrap();
+            let (_, seq_a) = VdfIteration::<G1>::compute(iters, &x0, &y0, &mr_a);
+            let (_, seq_b) = VdfIteration::<G1>::compute(iters, &x0, &y0, &mr_b);
 
-        // They should have different final states (x stays same since VDF is same,
-        // but y differs because merkle root is absorbed)
-        let states_differ =
-            last_a.x_i_plus_1 != last_b.x_i_plus_1 || last_a.y_i_plus_1 != last_b.y_i_plus_1;
+            let last_a = seq_a.last().unwrap();
+            let last_b = seq_b.last().unwrap();
+
+            // Different merkle roots must produce different final states
+            if last_a.x_i_plus_1 != last_b.x_i_plus_1 || last_a.y_i_plus_1 != last_b.y_i_plus_1 {
+                pass_count += 1;
+            }
+        }
 
         TestResult {
             name: "Equivocation attempt detection".into(),
             test_type: "negative".into(),
-            trials: 1,
-            successes: if states_differ { 1 } else { 0 },
-            verdict: if states_differ {
+            trials: n,
+            successes: pass_count,
+            verdict: if pass_count == n {
                 Verdict::PASS
             } else {
                 Verdict::FAIL
             },
             detail: format!(
-                "Two chains from same prefix with different roots: states {}",
-                if states_differ {
-                    "DIFFER (equivocation detected)"
-                } else {
-                    "SAME (equivocation undetected!)"
-                }
+                "{pass_count}/{n} divergent chains produce distinct states"
             ),
             duration_ms: format_duration(t0.elapsed()),
         }
@@ -2386,7 +2401,7 @@ mod theorem6 {
         result
             .tests
             .push(test_independent_verification((trials / 20).max(5)));
-        result.tests.push(test_corrupt_chunk_rejection());
+        result.tests.push(test_corrupt_chunk_rejection((trials / 10).max(10)));
         result.tests.push(test_invalid_proof_rejection());
 
         result.compute_verdict();
@@ -2479,72 +2494,81 @@ mod theorem6 {
 
     fn test_independent_verification(n: usize) -> TestResult {
         let t0 = Instant::now();
-        // Same proof, two independent verifiers should agree
-        let mut prover_state = prover::ProverState::setup();
-        prover_state
-            .prove_step(&merkle::sha256(b"independent-verify"))
-            .expect("prove_step failed");
-        let (proof_bytes, vk_bytes) = prover_state.compress().expect("compress failed");
+        // Build n distinct proofs, compress each, verify each independently
+        // Tests that the compress→verify pipeline works for varied inputs
+        let mut pass_count = 0usize;
 
-        let mut agree_count = 0usize;
-        for _ in 0..n {
+        for i in 0..n {
+            let mut prover_state = prover::ProverState::setup();
+            let root = merkle::sha256(format!("independent-verify-{i}").as_bytes());
+            prover_state
+                .prove_step(&root)
+                .expect("prove_step failed");
+            let (proof_bytes, vk_bytes) = prover_state.compress().expect("compress failed");
+
+            // Two verifications of the same proof must agree
             let v1 = prover::verify_compressed(&proof_bytes, &vk_bytes, 1).is_ok();
             let v2 = prover::verify_compressed(&proof_bytes, &vk_bytes, 1).is_ok();
-            if v1 == v2 {
-                agree_count += 1;
+            if v1 && v2 && v1 == v2 {
+                pass_count += 1;
             }
         }
 
         TestResult {
-            name: "Independent verification agreement".into(),
+            name: "Independent verification (distinct proofs)".into(),
             test_type: "empirical".into(),
             trials: n,
-            successes: agree_count,
-            verdict: if agree_count == n {
+            successes: pass_count,
+            verdict: if pass_count == n {
                 Verdict::PASS
             } else {
                 Verdict::FAIL
             },
-            detail: format!("{agree_count}/{n} verifier pairs agree"),
+            detail: format!("{pass_count}/{n} distinct proofs verified independently"),
             duration_ms: format_duration(t0.elapsed()),
         }
     }
 
-    fn test_corrupt_chunk_rejection() -> TestResult {
+    fn test_corrupt_chunk_rejection(n: usize) -> TestResult {
         let t0 = Instant::now();
-        let data = b"corrupt-chunk-test-data-with-enough-bytes-for-merkle-tree!!";
-        let chunks = erasure::encode(data);
+        let mut pass_count = 0usize;
 
-        let chunk_hashes: Vec<[u8; 32]> = chunks.iter().map(|c| merkle::sha256(c)).collect();
-        let tree = MerkleTree::build(&chunk_hashes);
-        let root = tree.root();
+        for i in 0..n {
+            let data = format!("corrupt-chunk-test-{i}-with-enough-bytes-for-merkle-tree!!");
+            let chunks = erasure::encode(data.as_bytes());
 
-        // Valid chunk 0 proof
-        let proof = tree.proof(0);
-        let valid = proof.verify(&chunk_hashes[0], &root);
+            let chunk_hashes: Vec<[u8; 32]> = chunks.iter().map(|c| merkle::sha256(c)).collect();
+            let tree = MerkleTree::build(&chunk_hashes);
+            let root = tree.root();
 
-        // Corrupt chunk 0 → different hash → proof fails
-        let mut corrupt = chunks[0].clone();
-        corrupt[0] ^= 0xFF;
-        let corrupt_hash = merkle::sha256(&corrupt);
-        let rejected = !proof.verify(&corrupt_hash, &root);
+            // Pick chunk index based on trial
+            let chunk_idx = i % chunks.len();
+            let proof = tree.proof(chunk_idx);
+            let valid = proof.verify(&chunk_hashes[chunk_idx], &root);
 
-        let pass = valid && rejected;
+            // Corrupt chunk at varying position
+            let mut corrupt = chunks[chunk_idx].clone();
+            let corrupt_pos = i % corrupt.len();
+            corrupt[corrupt_pos] ^= 0xFF;
+            let corrupt_hash = merkle::sha256(&corrupt);
+            let rejected = !proof.verify(&corrupt_hash, &root);
+
+            if valid && rejected {
+                pass_count += 1;
+            }
+        }
+
         TestResult {
             name: "Corrupt chunk Merkle rejection".into(),
             test_type: "negative".into(),
-            trials: 1,
-            successes: if pass { 1 } else { 0 },
-            verdict: if pass { Verdict::PASS } else { Verdict::FAIL },
-            detail: format!(
-                "Valid chunk: {}, corrupt chunk: {}",
-                if valid { "VERIFIED" } else { "failed" },
-                if rejected {
-                    "REJECTED (correct)"
-                } else {
-                    "accepted (WRONG)"
-                }
-            ),
+            trials: n,
+            successes: pass_count,
+            verdict: if pass_count == n {
+                Verdict::PASS
+            } else {
+                Verdict::FAIL
+            },
+            detail: format!("{pass_count}/{n} corrupted chunks correctly rejected"),
             duration_ms: format_duration(t0.elapsed()),
         }
     }
@@ -2560,32 +2584,51 @@ mod theorem6 {
 
         // Valid proof should verify
         let valid = prover::verify_compressed(&proof_bytes, &vk_bytes, 1).is_ok();
-
-        // Corrupt 1 byte → should fail
-        let mut bad = proof_bytes.clone();
-        if bad.len() > 200 {
-            bad[200] ^= 0xFF;
-        } else {
-            bad[0] ^= 0xFF;
+        if !valid {
+            return TestResult {
+                name: "Invalid proof rejection (multi-position)".into(),
+                test_type: "negative".into(),
+                trials: 1,
+                successes: 0,
+                verdict: Verdict::FAIL,
+                detail: "Valid proof didn't verify".into(),
+                duration_ms: format_duration(t0.elapsed()),
+            };
         }
-        let rejected = prover::verify_compressed(&bad, &vk_bytes, 1).is_err();
 
-        let pass = valid && rejected;
+        // Corrupt at multiple positions spread across the proof
+        let positions: Vec<usize> = {
+            let len = proof_bytes.len();
+            let mut pos = vec![0, len / 4, len / 2, 3 * len / 4, len - 1];
+            for i in 5..50 {
+                pos.push(i * len / 50);
+            }
+            pos.sort();
+            pos.dedup();
+            pos.into_iter().filter(|&p| p < len).collect()
+        };
+
+        let n = positions.len();
+        let mut rejected_count = 0;
+        for &pos in &positions {
+            let mut bad = proof_bytes.clone();
+            bad[pos] ^= 0xFF;
+            if prover::verify_compressed(&bad, &vk_bytes, 1).is_err() {
+                rejected_count += 1;
+            }
+        }
+
         TestResult {
-            name: "Invalid proof rejection".into(),
+            name: "Invalid proof rejection (multi-position)".into(),
             test_type: "negative".into(),
-            trials: 1,
-            successes: if pass { 1 } else { 0 },
-            verdict: if pass { Verdict::PASS } else { Verdict::FAIL },
-            detail: format!(
-                "Valid: {}, corrupted: {}",
-                if valid { "VERIFIED" } else { "failed" },
-                if rejected {
-                    "REJECTED (correct)"
-                } else {
-                    "accepted (WRONG)"
-                }
-            ),
+            trials: n,
+            successes: rejected_count,
+            verdict: if rejected_count == n {
+                Verdict::PASS
+            } else {
+                Verdict::FAIL
+            },
+            detail: format!("{rejected_count}/{n} corruption positions correctly rejected"),
             duration_ms: format_duration(t0.elapsed()),
         }
     }
@@ -2618,7 +2661,7 @@ fn main() {
 
     println!();
     println!("\x1b[1m======================================================================\x1b[0m");
-    println!("\x1b[1m  VDF Timestamper — Formal Verification Suite\x1b[0m");
+    println!("\x1b[1m  VDF Timestamper — Empirical Security Validation Suite\x1b[0m");
     println!("\x1b[1m======================================================================\x1b[0m");
     println!();
     println!("  \x1b[36mTrials:\x1b[0m    {}", args.trials);
@@ -2665,7 +2708,7 @@ fn main() {
     let properties = vec![p1, p2, p3, p4, p5, p6];
     let total_trials: usize = properties
         .iter()
-        .flat_map(|t| t.tests.iter())
+        .flat_map(|p| p.tests.iter())
         .map(|t| t.trials)
         .sum();
     let overall_verdict = if properties.iter().all(|p| p.verdict == report::Verdict::PASS) {
