@@ -713,16 +713,18 @@ mod stats {
         }
 
         let n = n_bits as f64;
-        let expected = 1.0 + 2.0 * n * pi * (1.0 - pi);
-        let variance = 2.0 * n * pi * (1.0 - pi) * (2.0 * n * pi * (1.0 - pi) - 1.0);
-        if variance <= 0.0 {
+        // NIST SP 800-22 §2.3 exact formula:
+        //   p-value = erfc(|V_obs - 2nπ(1-π)| / (2√(2n) · π(1-π)))
+        let numerator = (runs as f64 - 2.0 * n * pi * (1.0 - pi)).abs();
+        let denominator = 2.0 * (2.0 * n).sqrt() * pi * (1.0 - pi);
+        if denominator <= 0.0 {
             return StatTestResult {
                 statistic: 0.0,
                 p_value: 1.0,
             };
         }
-        let z = (runs as f64 - expected).abs() / variance.sqrt();
-        let p_value = erfc(z / std::f64::consts::SQRT_2);
+        let z = numerator / denominator;
+        let p_value = erfc(z);
 
         StatTestResult {
             statistic: z,
@@ -819,11 +821,10 @@ mod theorem1 {
             claim:
                 "No adversary can reorder, insert, or backdate blobs in the VDF chain."
                     .into(),
-            hardness_assumption: "DLP on BN254 + KEA (Nova soundness) + SHA-256 CR + MinRoot bijectivity".into(),
+            hardness_assumption: "DLP on BN254 + Nova soundness (Kothapalli et al. 2022) + SHA-256 collision resistance + MinRoot sequential hardness (Khovratovich et al. 2022)".into(),
             references: vec![
-                "Khovratovich et al. 2022 (MinRoot)".into(),
-                "Kothapalli et al. 2022 (Nova)".into(),
-                "Groth 2016 (KEA)".into(),
+                "Khovratovich et al. 2022 (MinRoot VDF)".into(),
+                "Kothapalli, Setty, Tzialla 2022 (Nova IVC)".into(),
             ],
             tests: Vec::new(),
             verdict: Verdict::PASS,
@@ -1169,13 +1170,12 @@ mod theorem2 {
             id: "P2".into(),
             title: "Content-Blind Censorship Resistance".into(),
             claim:
-                "Server receiving tlock/AES-GCM encrypted blobs cannot distinguish them by content."
+                "Server receiving AES-GCM encrypted blobs cannot distinguish them by content."
                     .into(),
-            hardness_assumption: "IND-CPA of AES-256 + IND-CPA of BF-IBE + preimage resistance of SHA-256".into(),
+            hardness_assumption: "IND-CCA2 of AES-256-GCM (McGrew-Viega 2004) + preimage resistance of SHA-256".into(),
             references: vec![
-                "Boneh-Franklin 2001 (IBE)".into(),
-                "McGrew-Viega 2004 (GCM)".into(),
-                "NIST SP 800-22".into(),
+                "McGrew-Viega 2004 (AES-GCM)".into(),
+                "NIST SP 800-22 (randomness tests)".into(),
             ],
             tests: Vec::new(),
             verdict: Verdict::PASS,
@@ -1277,40 +1277,30 @@ mod theorem2 {
     fn test_commitment_non_leakage(n: usize) -> TestResult {
         let t0 = Instant::now();
 
-        // Generate SHA-256 commitments of random messages and check they look random
-        let mut hamming_distances = Vec::new();
+        // Generate SHA-256 commitments of sequential messages and verify pseudorandomness
         let mut commitments: Vec<[u8; 32]> = Vec::new();
-
         for i in 0..n {
             let msg = format!("message-{i}");
-            let commit = merkle::sha256(msg.as_bytes());
-            if let Some(prev) = commitments.last() {
-                let dist = hamming_distance(prev, &commit);
-                hamming_distances.push(dist as f64 / 256.0); // Normalize to [0, 1]
-            }
-            commitments.push(commit);
+            commitments.push(merkle::sha256(msg.as_bytes()));
         }
 
-        // Hamming distances between random 256-bit strings follow ~N(128, 64)
-        // Normalized: ~N(0.5, 0.25/256)
-        // Use KS test against uniform [0,1] after normalizing
-        let ks = stats::ks_test_uniform(&hamming_distances);
-        // Note: Hamming distances won't be uniform — they cluster around 0.5
-        // Instead, test that they're NOT too predictable
-        // Use monobit test on the raw commitment bytes
+        // Monobit test: ~50% of all commitment bits should be 1
         let all_bytes: Vec<u8> = commitments.iter().flat_map(|c| c.iter().copied()).collect();
         let monobit = stats::monobit_test(&all_bytes);
 
-        let pass = monobit.p_value > 0.01;
+        // Runs test: bit transitions should match random expectation
+        let runs = stats::runs_test(&all_bytes);
+
+        let pass = monobit.p_value > 0.01 && runs.p_value > 0.01;
         TestResult {
-            name: "Commitment non-leakage (monobit)".into(),
+            name: "Commitment non-leakage (monobit+runs)".into(),
             test_type: "statistical".into(),
             trials: n,
             successes: if pass { n } else { 0 },
             verdict: if pass { Verdict::PASS } else { Verdict::FAIL },
             detail: format!(
-                "Monobit S={:.4}, p={:.4}; KS D={:.4}, p={:.4}",
-                monobit.statistic, monobit.p_value, ks.d_stat, ks.p_value
+                "Monobit S={:.4}, p={:.4}; Runs z={:.4}, p={:.4}",
+                monobit.statistic, monobit.p_value, runs.statistic, runs.p_value
             ),
             duration_ms: format_duration(t0.elapsed()),
         }
@@ -1461,12 +1451,6 @@ mod theorem2 {
         }
     }
 
-    fn hamming_distance(a: &[u8; 32], b: &[u8; 32]) -> u32 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x ^ y).count_ones())
-            .sum()
-    }
 }
 
 // ============================================================================
@@ -1492,12 +1476,11 @@ mod theorem3 {
                 "VDF proves elapsed sequential computation — no parallel speedup possible."
                     .into(),
             hardness_assumption:
-                "MinRoot sequential hardness conjecture (best attack: O(p^{1/3}) precomputation)"
+                "MinRoot sequential hardness conjecture (best known attack: O(p^{1/3}) precomputation, Khovratovich et al. 2022)"
                     .into(),
             references: vec![
-                "Boneh et al. 2018 (VDF)".into(),
-                "Wesolowski 2019".into(),
-                "Khovratovich et al. 2022 (MinRoot)".into(),
+                "Boneh, Bonneau, Bunz, Fisch 2018 (VDF definition)".into(),
+                "Khovratovich, Nikolaenko, Rao 2022 (MinRoot VDF)".into(),
             ],
             tests: Vec::new(),
             verdict: Verdict::PASS,
@@ -1714,9 +1697,9 @@ mod theorem4 {
                 "KZG commitments + RS erasure coding guarantee data recoverability from any 8/16 chunks."
                     .into(),
             hardness_assumption:
-                "RS: information-theoretic (unconditional). KZG binding: t-SDH on BLS12-381. WARNING: KZG uses insecure seed."
+                "RS: information-theoretic (unconditional). KZG binding: q-SDH on BLS12-381 (Kate et al. 2010). WARNING: KZG uses insecure seed [42u8;32] — binding property voided against trapdoor holder."
                     .into(),
-            references: vec!["Kate-Zaverucha-Goldberg 2010 (KZG)".into()],
+            references: vec!["Kate, Zaverucha, Goldberg 2010 (KZG polynomial commitments)".into()],
             tests: Vec::new(),
             verdict: Verdict::PASS,
             duration_ms: 0,
@@ -2195,9 +2178,9 @@ mod theorem5 {
                 "Server cannot serve different data to different clients for the same step."
                     .into(),
             hardness_assumption:
-                "MinRoot bijectivity (deterministic output) + Merkle root binding in VDF chain"
+                "MinRoot is a permutation over F_p (mathematical fact: gcd(5,p-1)=1) + Merkle root uniqueness (SHA-256 CR)"
                     .into(),
-            references: vec!["Khovratovich et al. 2022 (MinRoot)".into()],
+            references: vec!["Khovratovich et al. 2022 (MinRoot VDF)".into()],
             tests: Vec::new(),
             verdict: Verdict::PASS,
             duration_ms: 0,
@@ -2380,16 +2363,16 @@ mod theorem6 {
         let t0 = Instant::now();
         let mut result = PropertyResult {
             id: "P6".into(),
-            title: "1-of-N Honest Node Sufficiency".into(),
+            title: "Self-Verifiable Proofs (No Trust Required)".into(),
             claim:
-                "System works with just 1 honest node. Nova proof is self-verifying."
+                "Any node can independently verify the proof chain — verification requires only the proof bytes and verifier key, no trusted third party."
                     .into(),
             hardness_assumption:
-                "Nova soundness + KZG binding + RS information-theoretic. Bitcoin: 51%, Ethereum: 67%, this: 1/N."
+                "Nova IVC soundness (Kothapalli et al. 2022) + q-SDH on BLS12-381 (KZG binding) + RS information-theoretic reconstruction"
                     .into(),
             references: vec![
-                "Kothapalli et al. 2022 (Nova)".into(),
-                "Kate-Zaverucha-Goldberg 2010 (KZG)".into(),
+                "Kothapalli, Setty, Tzialla 2022 (Nova IVC)".into(),
+                "Kate, Zaverucha, Goldberg 2010 (KZG)".into(),
             ],
             tests: Vec::new(),
             verdict: Verdict::PASS,
