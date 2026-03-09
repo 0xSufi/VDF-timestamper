@@ -14,6 +14,10 @@ use crate::prover::ProverState;
 use crate::rate_limit::RateLimiter;
 use crate::types::*;
 
+/// Maximum blob payload size in bytes (64 KB).
+/// Larger blobs exceed KZG MAX_DEGREE and risk OOM in erasure encoding.
+const MAX_BLOB_BYTES: usize = 64 * 1024;
+
 pub struct AppState {
     pub prover: Mutex<ProverState>,
     pub blob_queue: Mutex<Vec<Blob>>,
@@ -46,6 +50,12 @@ async fn submit_blob(
     if !state.rate_limiter.check(addr.ip()).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
+    if sub.sequencer_id.is_empty() || sub.data.is_empty() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if sub.data.len() > MAX_BLOB_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
     let hash = hex::encode(merkle::sha256(sub.data.as_bytes()));
     let blob = Blob {
         sequencer_id: sub.sequencer_id,
@@ -75,6 +85,12 @@ async fn submit_encrypted_blob(
 ) -> Result<Json<BlobResponse>, StatusCode> {
     if !state.rate_limiter.check(addr.ip()).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if sub.sequencer_id.is_empty() || sub.ciphertext_hex.is_empty() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if sub.ciphertext_hex.len() > MAX_BLOB_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     // Server sees only opaque ciphertext — can't discriminate on content
     let hash = hex::encode(merkle::sha256(sub.ciphertext_hex.as_bytes()));
@@ -106,6 +122,12 @@ async fn submit_timelock_blob(
 ) -> Result<Json<BlobResponse>, StatusCode> {
     if !state.rate_limiter.check(addr.ip()).await {
         return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    if sub.sequencer_id.is_empty() || sub.ciphertext_hex.is_empty() {
+        return Err(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    if sub.ciphertext_hex.len() > MAX_BLOB_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     // Hash the AES ciphertext for identification
     let hash = hex::encode(merkle::sha256(sub.ciphertext_hex.as_bytes()));

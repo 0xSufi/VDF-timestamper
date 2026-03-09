@@ -76,13 +76,22 @@ async fn main() {
     info!("  GET  /step/{{n}}/chunk/{{i}} - DA chunk + merkle proof");
     info!("  GET  /metrics             - prometheus metrics");
 
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            error!(addr, error = %e, "Failed to bind — is another instance running?");
+            std::process::exit(1);
+        }
+    };
+    if let Err(e) = axum::serve(
         listener,
         api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
-    .unwrap();
+    {
+        error!(error = %e, "Server error");
+        std::process::exit(1);
+    }
 }
 
 async fn step_loop(state: Arc<AppState>) {

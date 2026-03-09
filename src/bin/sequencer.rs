@@ -22,7 +22,7 @@ struct Args {
     count: u64,
 
     /// Encrypt blobs before submission (censorship resistance)
-    #[arg(short, long, default_value = "true")]
+    #[arg(short, long)]
     encrypt: bool,
 
     /// Use timelock encryption (auto-reveal via drand beacon)

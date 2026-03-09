@@ -105,13 +105,23 @@ fn open_proof(
 
 impl KzgParams {
     /// Generate KZG parameters with a deterministic seed.
-    /// WARNING: Known trapdoor. Production must use a Powers of Tau ceremony.
+    ///
+    /// # SECURITY WARNING
+    ///
+    /// This uses a KNOWN seed `[42u8; 32]`. The trapdoor (toxic waste) is public.
+    /// Anyone can forge valid-looking KZG proofs. This is suitable ONLY for
+    /// development/testing. Production deployment MUST use a Powers of Tau
+    /// ceremony or switch to a transparent scheme (FRI/DARK).
     pub fn setup() -> Self {
-        info!("Generating KZG parameters (deterministic seed)");
         let start = std::time::Instant::now();
+        tracing::warn!("==========================================================");
+        tracing::warn!("KZG TRUSTED SETUP USING DETERMINISTIC SEED — NOT SECURE!");
+        tracing::warn!("The trapdoor is known. KZG proofs can be forged.");
+        tracing::warn!("DO NOT rely on KZG DA validity in production.");
+        tracing::warn!("==========================================================");
         let mut rng = ark_std::rand::rngs::StdRng::from_seed([42u8; 32]);
         let params = PCS::setup(MAX_DEGREE, false, &mut rng).expect("KZG setup failed");
-        info!(elapsed = ?start.elapsed(), max_degree = MAX_DEGREE, "KZG parameters ready");
+        info!(elapsed = ?start.elapsed(), max_degree = MAX_DEGREE, "KZG parameters ready (INSECURE SEED)");
         KzgParams { params }
     }
 

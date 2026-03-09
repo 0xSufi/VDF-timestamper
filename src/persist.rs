@@ -32,8 +32,18 @@ pub struct DataDir {
 impl DataDir {
     pub fn open(path: &str) -> Self {
         let base = PathBuf::from(path);
-        fs::create_dir_all(&base).expect("failed to create data directory");
-        let db = sled::open(base.join("db")).expect("failed to open sled database");
+        if let Err(e) = fs::create_dir_all(&base) {
+            eprintln!("FATAL: failed to create data directory '{path}': {e}");
+            std::process::exit(1);
+        }
+        let db = match sled::open(base.join("db")) {
+            Ok(db) => db,
+            Err(e) => {
+                eprintln!("FATAL: failed to open database at '{path}/db': {e}");
+                eprintln!("Hint: if another instance is running, stop it first.");
+                std::process::exit(1);
+            }
+        };
         DataDir { db, base }
     }
 
