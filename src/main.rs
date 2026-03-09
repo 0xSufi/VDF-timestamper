@@ -51,7 +51,12 @@ async fn main() {
         blob_queue: Mutex::new(Vec::new()),
         step_records: Mutex::new(recovered_records),
         data: data.clone(),
-        rate_limiter: rate_limit::RateLimiter::new(100), // 100 blobs/minute per IP
+        rate_limiter: rate_limit::RateLimiter::new(
+            std::env::var("RATE_LIMIT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(100),
+        ),
         kzg_params,
     });
 
@@ -95,7 +100,12 @@ async fn main() {
 }
 
 async fn step_loop(state: Arc<AppState>) {
-    let interval = Duration::from_secs(10);
+    let interval = Duration::from_secs(
+        std::env::var("STEP_INTERVAL")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10),
+    );
     loop {
         tokio::time::sleep(interval).await;
 
