@@ -9,9 +9,11 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::merkle;
+use crate::p2p::{P2pCommand, P2pStats};
 use crate::persist::DataDir;
 use crate::prover::ProverState;
 use crate::rate_limit::RateLimiter;
+use crate::settlement::SettlementEngine;
 use crate::types::*;
 
 /// Maximum blob payload size in bytes (64 KB).
@@ -25,6 +27,14 @@ pub struct AppState {
     pub data: DataDir,
     pub rate_limiter: RateLimiter,
     pub kzg_params: crate::kzg_da::KzgParams,
+    // P2P fields (None when running in single-node mode)
+    pub node_id: String,
+    pub node_name: String,
+    pub p2p_cmd_tx: Option<tokio::sync::mpsc::Sender<P2pCommand>>,
+    pub settlement: Mutex<SettlementEngine>,
+    pub p2p_stats: Arc<Mutex<P2pStats>>,
+    /// O(1) lookup set for committed blob hashes (avoids O(n) scans during dedup)
+    pub committed_blob_hashes: Mutex<std::collections::HashSet<String>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -39,6 +49,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/proof/export", get(export_proof))
         .route("/step/{n}/chunk/{index}", get(get_chunk))
         .route("/metrics", get(metrics_endpoint))
+        .route("/settlement/status", get(settlement_status))
+        .route("/p2p/status", get(p2p_status))
         .with_state(state)
 }
 
@@ -70,8 +82,20 @@ async fn submit_blob(
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
-    q.push(blob);
+    q.push(blob.clone());
     crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+    drop(q);
+
+    // Gossip to peers
+    if let Some(tx) = &state.p2p_cmd_tx {
+        let gossip = GossipBlob {
+            blob_hash: hash.clone(),
+            blob,
+            origin_node: state.node_id.clone(),
+        };
+        let _ = tx.send(P2pCommand::GossipBlob(gossip)).await;
+    }
+
     Ok(Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
@@ -107,8 +131,19 @@ async fn submit_encrypted_blob(
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
-    q.push(blob);
+    q.push(blob.clone());
     crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+    drop(q);
+
+    if let Some(tx) = &state.p2p_cmd_tx {
+        let gossip = GossipBlob {
+            blob_hash: hash.clone(),
+            blob,
+            origin_node: state.node_id.clone(),
+        };
+        let _ = tx.send(P2pCommand::GossipBlob(gossip)).await;
+    }
+
     Ok(Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
@@ -144,8 +179,19 @@ async fn submit_timelock_blob(
     };
     let mut q = state.blob_queue.lock().await;
     let pos = q.len();
-    q.push(blob);
+    q.push(blob.clone());
     crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+    drop(q);
+
+    if let Some(tx) = &state.p2p_cmd_tx {
+        let gossip = GossipBlob {
+            blob_hash: hash.clone(),
+            blob,
+            origin_node: state.node_id.clone(),
+        };
+        let _ = tx.send(P2pCommand::GossipBlob(gossip)).await;
+    }
+
     Ok(Json(BlobResponse {
         blob_hash: hash,
         queue_position: pos,
@@ -387,6 +433,57 @@ async fn export_proof(State(state): State<Arc<AppState>>) -> Json<Result<ProofEx
 
 async fn metrics_endpoint() -> String {
     crate::metrics::encode_metrics()
+}
+
+async fn settlement_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<SettlementStatusResponse> {
+    let prover = state.prover.lock().await;
+    let recs = state.step_records.lock().await;
+    let settlement = state.settlement.lock().await;
+
+    let statuses = settlement.compute_settlement(&recs, &state.node_id);
+    let settled_count = statuses.iter().filter(|s| s.settled).count();
+    let pending_count = statuses.iter().filter(|s| !s.settled).count();
+
+    let chains = settlement.chain_summaries(
+        &state.node_id,
+        prover.genesis_timestamp,
+        &recs,
+        Some(&state.node_name),
+    );
+
+    let recent_settled: Vec<BlobSettlementStatus> = statuses
+        .into_iter()
+        .filter(|s| s.settled)
+        .rev()
+        .take(50)
+        .collect();
+
+    Json(SettlementStatusResponse {
+        local_node_id: state.node_id.clone(),
+        local_chain_height: prover.step_count,
+        known_chains: chains,
+        settled_blob_count: settled_count,
+        pending_blob_count: pending_count,
+        settlement_delay_k: settlement.settlement_delay_k,
+        recent_settled,
+    })
+}
+
+async fn p2p_status(State(state): State<Arc<AppState>>) -> Json<P2pStatusResponse> {
+    let stats = state.p2p_stats.lock().await;
+    let settlement = state.settlement.lock().await;
+    Json(P2pStatusResponse {
+        node_id: state.node_id.clone(),
+        node_name: state.node_name.clone(),
+        connected_peers: stats.connected_peers,
+        known_chains: settlement.remote_chains.len(),
+        gossip_blobs_sent: stats.blobs_sent,
+        gossip_blobs_received: stats.blobs_received,
+        gossip_steps_sent: stats.steps_sent,
+        gossip_steps_received: stats.steps_received,
+    })
 }
 
 fn now() -> u64 {

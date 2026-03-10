@@ -5,32 +5,66 @@ mod erasure;
 mod kzg_da;
 mod merkle;
 mod metrics;
+mod p2p;
 mod persist;
 mod prover;
 mod rate_limit;
+mod settlement;
 mod timelock;
 mod types;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use api::AppState;
+use p2p::{P2pCommand, P2pConfig, P2pEvent, P2pStats};
 use persist::DataDir;
 use prover::ProverState;
-use types::{Blob, StepRecord};
+use settlement::SettlementEngine;
+use types::{Blob, GossipBlob, GossipStep, StepRecord};
 
-const DATA_PATH: &str = "data";
+use clap::Parser;
+
+#[derive(Parser)]
+#[command(name = "vdf-timestamper", about = "VDF timestamping server with P2P gossip")]
+struct Args {
+    /// HTTP API port
+    #[arg(long, default_value = "3333")]
+    http_port: u16,
+
+    /// P2P listen port (enables gossip network). 0 = disabled.
+    #[arg(long, default_value = "0")]
+    p2p_port: u16,
+
+    /// Bootstrap peer multiaddrs (comma-separated)
+    #[arg(long, default_value = "")]
+    bootstrap_peers: String,
+
+    /// Human-readable node name
+    #[arg(long, default_value = "")]
+    node_name: String,
+
+    /// Settlement delay K (steps before age-based settlement)
+    #[arg(long, default_value = "6")]
+    settlement_delay: usize,
+
+    /// Data directory path
+    #[arg(long, default_value = "data")]
+    data_path: String,
+}
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+    let args = Args::parse();
 
     info!("=== VDF Timestamping Server ===");
 
-    let data = DataDir::open(DATA_PATH);
+    let data = DataDir::open(&args.data_path);
 
     // Try to recover from disk, otherwise fresh start
     let (prover, recovered_records) = match ProverState::recover(&data) {
@@ -46,6 +80,76 @@ async fn main() {
 
     let kzg_params = kzg_da::KzgParams::setup();
 
+    // P2P setup
+    let p2p_stats = Arc::new(Mutex::new(P2pStats::default()));
+    let p2p_enabled = args.p2p_port > 0;
+
+    let node_name = if args.node_name.is_empty() {
+        format!("node-{}", &hex::encode(rand::random::<[u8; 4]>()))
+    } else {
+        args.node_name.clone()
+    };
+
+    let mut p2p_cmd_tx = None;
+    let mut p2p_evt_rx = None;
+    let mut node_id = "local".to_string();
+
+    if p2p_enabled {
+        let bootstrap: Vec<String> = args
+            .bootstrap_peers
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let keypair_path = format!("{}/node_key", args.data_path);
+
+        let config = P2pConfig {
+            listen_port: args.p2p_port,
+            bootstrap_peers: bootstrap,
+            node_name: node_name.clone(),
+            keypair_path,
+        };
+
+        match p2p::spawn_p2p(config, p2p_stats.clone()).await {
+            Ok((tx, rx, peer_id)) => {
+                node_id = peer_id;
+                p2p_cmd_tx = Some(tx);
+                p2p_evt_rx = Some(rx);
+                info!(node_id = %node_id, name = %node_name, "P2P gossip enabled");
+            }
+            Err(e) => {
+                error!(error = %e, "Failed to start P2P — running in single-node mode");
+            }
+        }
+    }
+
+    // Recover remote chains from disk
+    let mut settlement_engine = SettlementEngine::new(args.settlement_delay);
+    for remote_node_id in data.list_remote_nodes() {
+        if let Some((genesis, name)) = data.load_remote_chain_meta(&remote_node_id) {
+            let chain = settlement_engine.get_or_create_chain(&remote_node_id, genesis, name);
+            for step in data.load_remote_steps(&remote_node_id) {
+                chain.steps.push(step);
+            }
+            info!(
+                node = %remote_node_id,
+                steps = chain.steps.len(),
+                "Recovered remote chain"
+            );
+        }
+    }
+
+    // Build committed blob hash index for O(1) dedup
+    let committed_hashes: HashSet<String> = recovered_records
+        .iter()
+        .flat_map(|r| {
+            r.blobs
+                .iter()
+                .map(|b| hex::encode(merkle::sha256(b.data.as_bytes())))
+        })
+        .collect();
+
     let state = Arc::new(AppState {
         prover: Mutex::new(prover),
         blob_queue: Mutex::new(Vec::new()),
@@ -58,18 +162,30 @@ async fn main() {
                 .unwrap_or(100),
         ),
         kzg_params,
+        node_id: node_id.clone(),
+        node_name: node_name.clone(),
+        p2p_cmd_tx: p2p_cmd_tx.clone(),
+        settlement: Mutex::new(settlement_engine),
+        p2p_stats: p2p_stats.clone(),
+        committed_blob_hashes: Mutex::new(committed_hashes),
     });
 
     // Background step loop
     let s = state.clone();
     tokio::spawn(async move { step_loop(s).await });
 
-    // Background tlock auto-decrypt loop (polls drand beacon)
+    // Background tlock auto-decrypt loop
     let s = state.clone();
     tokio::spawn(async move { timelock::auto_decrypt_loop(s).await });
 
-    let addr = "0.0.0.0:3333";
-    info!(addr, "Listening");
+    // P2P event processing loop
+    if let Some(evt_rx) = p2p_evt_rx {
+        let s = state.clone();
+        tokio::spawn(async move { p2p_event_loop(s, evt_rx).await });
+    }
+
+    let addr = format!("0.0.0.0:{}", args.http_port);
+    info!(addr = %addr, node = %node_name, "Listening");
     info!("  POST /blob                - submit plaintext blob");
     info!("  POST /blob/encrypted      - submit encrypted blob (voluntary reveal)");
     info!("  POST /blob/timelock       - submit timelock-encrypted blob (auto-reveal)");
@@ -80,11 +196,13 @@ async fn main() {
     info!("  GET  /proof/export        - download compressed proof");
     info!("  GET  /step/{{n}}/chunk/{{i}} - DA chunk + merkle proof");
     info!("  GET  /metrics             - prometheus metrics");
+    info!("  GET  /settlement/status   - multi-chain settlement view");
+    info!("  GET  /p2p/status          - P2P network status");
 
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
-            error!(addr, error = %e, "Failed to bind — is another instance running?");
+            error!(addr = %addr, error = %e, "Failed to bind — is another instance running?");
             std::process::exit(1);
         }
     };
@@ -96,6 +214,106 @@ async fn main() {
     {
         error!(error = %e, "Server error");
         std::process::exit(1);
+    }
+}
+
+/// Process incoming P2P events: gossiped blobs and steps from peers.
+async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Receiver<P2pEvent>) {
+    while let Some(event) = evt_rx.recv().await {
+        match event {
+            P2pEvent::ReceivedBlob(gossip_blob, _source_peer) => {
+                // Dedup: O(1) check against committed blobs
+                let hash = gossip_blob.blob_hash.clone();
+                {
+                    let committed = state.committed_blob_hashes.lock().await;
+                    if committed.contains(&hash) {
+                        continue;
+                    }
+                }
+
+                // O(queue_len) dedup against pending queue
+                let already_queued = {
+                    let q = state.blob_queue.lock().await;
+                    q.iter().any(|b| {
+                        hex::encode(merkle::sha256(b.data.as_bytes())) == hash
+                    })
+                };
+                if already_queued {
+                    continue;
+                }
+
+                info!(
+                    hash = %hash,
+                    from = %gossip_blob.origin_node,
+                    "Received gossiped blob"
+                );
+                let mut q = state.blob_queue.lock().await;
+                q.push(gossip_blob.blob);
+                metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+            }
+            P2pEvent::ReceivedStep(gossip_step, _source_peer) => {
+                let step_node = gossip_step
+                    .step
+                    .node_id
+                    .as_deref()
+                    .unwrap_or("unknown");
+                let step_num = gossip_step.step.step_number;
+
+                // Don't process our own steps
+                if step_node == state.node_id {
+                    continue;
+                }
+
+                info!(
+                    from_node = %step_node,
+                    step = step_num,
+                    "Received gossiped step"
+                );
+
+                let mut settlement = state.settlement.lock().await;
+                let chain = settlement.get_or_create_chain(
+                    step_node,
+                    gossip_step.chain_genesis,
+                    None,
+                );
+
+                match chain.try_append_step(
+                    gossip_step.step.clone(),
+                    &gossip_step.prev_vdf_x,
+                    &gossip_step.prev_vdf_y,
+                ) {
+                    Ok(()) => {
+                        // Persist to disk
+                        if let Err(e) = state.data.save_remote_step(step_node, &gossip_step.step) {
+                            error!(error = %e, "Failed to save remote step");
+                        }
+                        if let Err(e) = state.data.save_remote_chain_meta(
+                            step_node,
+                            gossip_step.chain_genesis,
+                            None,
+                        ) {
+                            error!(error = %e, "Failed to save remote chain meta");
+                        }
+                        metrics::REMOTE_CHAINS_KNOWN
+                            .set(settlement.remote_chains.len() as i64);
+                    }
+                    Err(e) => {
+                        warn!(
+                            from_node = %step_node,
+                            step = step_num,
+                            error = %e,
+                            "Rejected gossiped step"
+                        );
+                    }
+                }
+            }
+            P2pEvent::PeerConnected(peer_id) => {
+                info!(peer = %peer_id, "Peer connected");
+            }
+            P2pEvent::PeerDisconnected(peer_id) => {
+                info!(peer = %peer_id, "Peer disconnected");
+            }
+        }
     }
 }
 
@@ -127,6 +345,11 @@ async fn step_loop(state: Arc<AppState>) {
         let root = merkle::merkle_root(&mut leaf_hashes);
 
         let mut prover = state.prover.lock().await;
+
+        // Capture prev VDF state for gossip
+        let prev_vdf_x = prover::field_to_hex(&prover.vdf_x);
+        let prev_vdf_y = prover::field_to_hex(&prover.vdf_y);
+
         let step_start = std::time::Instant::now();
         match prover.prove_step(&root) {
             Ok(()) => {
@@ -136,6 +359,18 @@ async fn step_loop(state: Arc<AppState>) {
 
                 let step_num = prover.step_count - 1;
 
+                // Update committed blob hash index for O(1) dedup
+                {
+                    let blob_hashes: Vec<String> = blobs
+                        .iter()
+                        .map(|b| hex::encode(merkle::sha256(b.data.as_bytes())))
+                        .collect();
+                    let mut committed = state.committed_blob_hashes.lock().await;
+                    for h in blob_hashes {
+                        committed.insert(h);
+                    }
+                }
+
                 // KZG erasure-encode the blob batch for data availability
                 let blob_bytes = serde_json::to_vec(&blobs).expect("serialize blobs");
                 let original_len = blob_bytes.len();
@@ -143,7 +378,6 @@ async fn step_loop(state: Arc<AppState>) {
                     Ok(e) => e,
                     Err(e) => {
                         error!(error = %e, "KZG encode failed, falling back to RS");
-                        // Fallback to old RS encoding
                         let chunks = erasure::encode(&blob_bytes);
                         let chunk_hashes: Vec<[u8; 32]> =
                             chunks.iter().map(|c| merkle::sha256(c)).collect();
@@ -166,12 +400,14 @@ async fn step_loop(state: Arc<AppState>) {
                             da_original_len: Some(original_len),
                             kzg_commitment_hex: None,
                             kzg_vk_hex: None,
+                            node_id: Some(state.node_id.clone()),
                         };
                         if let Err(e) =
                             state.data.save_step_atomic(&prover.chain_state(), &record)
                         {
                             error!(error = %e, "Failed to persist step");
                         }
+                        gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
                         state.step_records.lock().await.push(record);
                         info!(step = prover.step_count, blobs = blobs.len(), "Step complete (RS fallback)");
                         continue;
@@ -217,12 +453,16 @@ async fn step_loop(state: Arc<AppState>) {
                     da_original_len: Some(original_len),
                     kzg_commitment_hex: Some(hex::encode(&encoded.commitment)),
                     kzg_vk_hex: Some(hex::encode(&encoded.vk)),
+                    node_id: Some(state.node_id.clone()),
                 };
 
                 // Atomic persist: chain state + step record in one sled batch
                 if let Err(e) = state.data.save_step_atomic(&prover.chain_state(), &record) {
                     error!(error = %e, "Failed to persist step atomically");
                 }
+
+                // Gossip step to peers
+                gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
 
                 state.step_records.lock().await.push(record);
                 info!(
@@ -241,6 +481,25 @@ async fn step_loop(state: Arc<AppState>) {
                 *q = returned;
             }
         }
+    }
+}
+
+async fn gossip_step(
+    state: &Arc<AppState>,
+    record: &StepRecord,
+    prev_vdf_x: &str,
+    prev_vdf_y: &str,
+    prover: &ProverState,
+) {
+    if let Some(tx) = &state.p2p_cmd_tx {
+        let gossip = GossipStep {
+            step: record.clone(),
+            chain_genesis: prover.genesis_timestamp,
+            prev_vdf_x: prev_vdf_x.to_string(),
+            prev_vdf_y: prev_vdf_y.to_string(),
+            iters_per_step: prover.iters,
+        };
+        let _ = tx.send(P2pCommand::GossipStep(gossip)).await;
     }
 }
 
