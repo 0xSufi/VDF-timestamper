@@ -260,6 +260,63 @@ pub fn field_to_hex(f: &F1) -> String {
     hex::encode(f.to_repr().as_ref())
 }
 
+/// Decode a hex string back to a field element (little-endian repr bytes).
+pub fn hex_to_field(hex_str: &str) -> Result<F1, String> {
+    let bytes = hex::decode(hex_str).map_err(|e| format!("decode hex: {e}"))?;
+    let mut repr = <F1 as PrimeField>::Repr::default();
+    let repr_ref = repr.as_mut();
+    if bytes.len() != repr_ref.len() {
+        return Err(format!(
+            "field element: expected {} bytes, got {}",
+            repr_ref.len(),
+            bytes.len()
+        ));
+    }
+    repr_ref.copy_from_slice(&bytes);
+    Option::from(F1::from_repr(repr)).ok_or_else(|| "non-canonical field element".to_string())
+}
+
+/// Verify a single VDF step by re-executing the MinRoot computation.
+/// This is the core anti-fraud check: given (prev_x, prev_y) and merkle_root,
+/// re-compute `iters` VDF iterations and verify the output matches claimed (x, y).
+///
+/// Cost: ~O(iters) field exponentiations (~4ms at 1024 iters on modern hardware).
+pub fn verify_vdf_step(
+    prev_x_hex: &str,
+    prev_y_hex: &str,
+    merkle_root_hex: &str,
+    iters: usize,
+    claimed_x_hex: &str,
+    claimed_y_hex: &str,
+) -> Result<(), String> {
+    if iters == 0 {
+        return Err("iters_per_step must be > 0".into());
+    }
+    let prev_x = hex_to_field(prev_x_hex)?;
+    let prev_y = hex_to_field(prev_y_hex)?;
+    let claimed_x = hex_to_field(claimed_x_hex)?;
+    let claimed_y = hex_to_field(claimed_y_hex)?;
+    let root_bytes: [u8; 32] = hex::decode(merkle_root_hex)
+        .map_err(|e| format!("decode merkle root: {e}"))?
+        .try_into()
+        .map_err(|_| "merkle root must be 32 bytes".to_string())?;
+    let mr_field = bytes_to_field(&root_bytes);
+
+    let (_, iterations) = VdfIteration::<G1>::compute(iters, &prev_x, &prev_y, &mr_field);
+    let last = iterations.last().ok_or("empty iterations")?;
+
+    if last.x_i_plus_1 != claimed_x || last.y_i_plus_1 != claimed_y {
+        return Err(format!(
+            "VDF output mismatch: computed ({},{}) != claimed ({},{})",
+            field_to_hex(&last.x_i_plus_1),
+            field_to_hex(&last.y_i_plus_1),
+            claimed_x_hex,
+            claimed_y_hex
+        ));
+    }
+    Ok(())
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -295,6 +352,90 @@ mod tests {
             vk_bytes.len()
         );
         verify_compressed(&proof_bytes, &vk_bytes, 1).expect("standalone verify failed");
+    }
+
+    #[test]
+    fn verify_vdf_step_accepts_valid() {
+        let mut prover = ProverState::setup();
+        let root = merkle::sha256(b"verify test");
+
+        let prev_x = field_to_hex(&prover.vdf_x);
+        let prev_y = field_to_hex(&prover.vdf_y);
+
+        prover.prove_step(&root).expect("prove failed");
+
+        let claimed_x = field_to_hex(&prover.vdf_x);
+        let claimed_y = field_to_hex(&prover.vdf_y);
+
+        verify_vdf_step(
+            &prev_x,
+            &prev_y,
+            &hex::encode(root),
+            prover.iters,
+            &claimed_x,
+            &claimed_y,
+        )
+        .expect("valid step should verify");
+    }
+
+    #[test]
+    fn verify_vdf_step_rejects_wrong_output() {
+        let mut prover = ProverState::setup();
+        let root = merkle::sha256(b"reject test");
+
+        let prev_x = field_to_hex(&prover.vdf_x);
+        let prev_y = field_to_hex(&prover.vdf_y);
+
+        prover.prove_step(&root).expect("prove failed");
+
+        // Tamper with the claimed output
+        let wrong_x = field_to_hex(&F1::from(999u64));
+        let claimed_y = field_to_hex(&prover.vdf_y);
+
+        let result = verify_vdf_step(
+            &prev_x,
+            &prev_y,
+            &hex::encode(root),
+            prover.iters,
+            &wrong_x,
+            &claimed_y,
+        );
+        assert!(result.is_err(), "tampered output should be rejected");
+    }
+
+    #[test]
+    fn verify_vdf_step_rejects_wrong_merkle_root() {
+        let mut prover = ProverState::setup();
+        let root = merkle::sha256(b"root test");
+
+        let prev_x = field_to_hex(&prover.vdf_x);
+        let prev_y = field_to_hex(&prover.vdf_y);
+
+        prover.prove_step(&root).expect("prove failed");
+
+        let claimed_x = field_to_hex(&prover.vdf_x);
+        let claimed_y = field_to_hex(&prover.vdf_y);
+
+        // Use a different merkle root
+        let wrong_root = hex::encode(merkle::sha256(b"wrong data"));
+
+        let result = verify_vdf_step(
+            &prev_x,
+            &prev_y,
+            &wrong_root,
+            prover.iters,
+            &claimed_x,
+            &claimed_y,
+        );
+        assert!(result.is_err(), "wrong merkle root should be rejected");
+    }
+
+    #[test]
+    fn hex_to_field_roundtrip() {
+        let f = F1::from(42u64);
+        let hex_str = field_to_hex(&f);
+        let recovered = hex_to_field(&hex_str).expect("roundtrip failed");
+        assert_eq!(f, recovered);
     }
 
     #[test]
