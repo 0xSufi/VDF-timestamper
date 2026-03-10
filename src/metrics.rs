@@ -37,6 +37,56 @@ pub static PROOF_VERIFY_FAILURES: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+// -- P2P metrics --
+
+pub static P2P_PEERS_CONNECTED: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!("p2p_peers_connected", "Number of connected P2P peers").unwrap()
+});
+
+pub static P2P_BLOBS_GOSSIPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "p2p_blobs_gossiped_total",
+        "Total blobs gossiped to peers"
+    )
+    .unwrap()
+});
+
+pub static P2P_BLOBS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "p2p_blobs_received_total",
+        "Total blobs received from peers"
+    )
+    .unwrap()
+});
+
+pub static P2P_STEPS_GOSSIPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "p2p_steps_gossiped_total",
+        "Total VDF steps gossiped to peers"
+    )
+    .unwrap()
+});
+
+pub static P2P_STEPS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "p2p_steps_received_total",
+        "Total VDF steps received from peers"
+    )
+    .unwrap()
+});
+
+pub static REMOTE_CHAINS_KNOWN: LazyLock<IntGauge> = LazyLock::new(|| {
+    register_int_gauge!("remote_chains_known", "Number of known remote VDF chains").unwrap()
+});
+
+pub static BLOBS_SETTLED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "blobs_settled_total",
+        "Total blobs settled across all chains"
+    )
+    .unwrap()
+});
+
 pub fn encode_metrics() -> String {
     let encoder = TextEncoder::new();
     let metric_families = prometheus::gather();
