@@ -13,8 +13,8 @@ mod settlement;
 mod timelock;
 mod types;
 
-use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -138,7 +138,17 @@ async fn main() {
     let local_iters = prover.iters;
     let mut settlement_engine = SettlementEngine::new(args.settlement_delay);
     for remote_node_id in data.list_remote_nodes() {
-        if let Some((genesis, name)) = data.load_remote_chain_meta(&remote_node_id) {
+        if let Some((genesis, name, remote_iters)) = data.load_remote_chain_meta(&remote_node_id) {
+            // Use the chain's own iters_per_step for verification, fall back to local
+            let verify_iters = remote_iters.unwrap_or(local_iters);
+            if verify_iters < MIN_ITERS_PER_STEP || verify_iters > MAX_ITERS_PER_STEP {
+                warn!(
+                    node = %remote_node_id,
+                    iters = verify_iters,
+                    "Recovery: remote chain iters out of range — skipping"
+                );
+                continue;
+            }
             let chain = settlement_engine.get_or_create_chain(&remote_node_id, genesis, name);
             let steps = data.load_remote_steps(&remote_node_id);
             let mut prev_x = String::new();
@@ -166,7 +176,7 @@ async fn main() {
                         &prev_x,
                         &prev_y,
                         &step.merkle_root,
-                        local_iters,
+                        verify_iters,
                         &step.vdf_x,
                         &step.vdf_y,
                     ) {
@@ -187,20 +197,21 @@ async fn main() {
             info!(
                 node = %remote_node_id,
                 steps = accepted,
+                iters = verify_iters,
                 "Recovered and verified remote chain"
             );
         }
     }
 
-    // Build committed blob hash index for O(1) dedup
-    let committed_hashes: HashSet<String> = recovered_records
-        .iter()
-        .flat_map(|r| {
-            r.blobs
-                .iter()
-                .map(|b| hex::encode(merkle::sha256(b.data.as_bytes())))
-        })
-        .collect();
+    // Build committed blob hash index for O(1) dedup (bounded LRU)
+    let mut committed_hashes = lru::LruCache::<String, ()>::new(
+        NonZeroUsize::new(500_000).unwrap(),
+    );
+    for rec in &recovered_records {
+        for b in &rec.blobs {
+            committed_hashes.put(hex::encode(merkle::sha256(b.data.as_bytes())), ());
+        }
+    }
 
     let state = Arc::new(AppState {
         prover: Mutex::new(prover),
@@ -220,6 +231,7 @@ async fn main() {
         settlement: Mutex::new(settlement_engine),
         p2p_stats: p2p_stats.clone(),
         committed_blob_hashes: Mutex::new(committed_hashes),
+        settlement_cache: Mutex::new(None),
     });
 
     // Background step loop
@@ -269,16 +281,16 @@ async fn main() {
     }
 }
 
-/// Per-peer step rate limiter: tracks timestamps of recent steps per source peer.
+/// Per-peer step rate limiter with bounded memory (LRU eviction of stale peers).
 struct PeerStepRateLimiter {
     /// peer_id -> list of step reception timestamps (kept for last 60s)
-    windows: HashMap<String, Vec<Instant>>,
+    windows: lru::LruCache<String, Vec<Instant>>,
 }
 
 impl PeerStepRateLimiter {
     fn new() -> Self {
         Self {
-            windows: HashMap::new(),
+            windows: lru::LruCache::new(NonZeroUsize::new(10_000).unwrap()),
         }
     }
 
@@ -286,13 +298,18 @@ impl PeerStepRateLimiter {
     fn check(&mut self, peer_id: &str) -> bool {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
-        let timestamps = self.windows.entry(peer_id.to_string()).or_default();
-        timestamps.retain(|t| *t > cutoff);
-        if timestamps.len() >= PEER_STEPS_PER_MINUTE {
-            return false;
+
+        if let Some(timestamps) = self.windows.get_mut(peer_id) {
+            timestamps.retain(|t| *t > cutoff);
+            if timestamps.len() >= PEER_STEPS_PER_MINUTE {
+                return false;
+            }
+            timestamps.push(now);
+            true
+        } else {
+            self.windows.put(peer_id.to_string(), vec![now]);
+            true
         }
-        timestamps.push(now);
-        true
     }
 }
 
@@ -325,11 +342,27 @@ async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Rec
                     continue;
                 }
 
+                // Validate blob payload size (same limit as HTTP API)
+                if gossip_blob.blob.data.len() > api::MAX_BLOB_BYTES {
+                    warn!(
+                        size = gossip_blob.blob.data.len(),
+                        max = api::MAX_BLOB_BYTES,
+                        "Gossiped blob exceeds max size — rejecting"
+                    );
+                    continue;
+                }
+
+                // Validate sequencer_id is present
+                if gossip_blob.blob.sequencer_id.is_empty() {
+                    warn!("Gossiped blob has empty sequencer_id — rejecting");
+                    continue;
+                }
+
                 // O(1) dedup against committed blobs
                 let hash = gossip_blob.blob_hash.clone();
                 {
                     let committed = state.committed_blob_hashes.lock().await;
-                    if committed.contains(&hash) {
+                    if committed.peek(&hash).is_some() {
                         continue;
                     }
                 }
@@ -494,6 +527,7 @@ async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Rec
                             step_node,
                             gossip_step.chain_genesis,
                             None,
+                            Some(gossip_step.iters_per_step),
                         ) {
                             error!(error = %e, "Failed to save remote chain meta");
                         }
@@ -570,7 +604,7 @@ async fn step_loop(state: Arc<AppState>) {
                         .collect();
                     let mut committed = state.committed_blob_hashes.lock().await;
                     for h in blob_hashes {
-                        committed.insert(h);
+                        committed.put(h, ());
                     }
                 }
 

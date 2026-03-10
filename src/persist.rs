@@ -222,12 +222,14 @@ impl DataDir {
         node_id: &str,
         genesis_timestamp: u64,
         node_name: Option<&str>,
+        iters_per_step: Option<usize>,
     ) -> Result<(), String> {
         let key = format!("remote:{node_id}:meta");
         let meta = serde_json::json!({
             "node_id": node_id,
             "genesis_timestamp": genesis_timestamp,
             "node_name": node_name,
+            "iters_per_step": iters_per_step,
         });
         let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
         self.db
@@ -237,14 +239,15 @@ impl DataDir {
         Ok(())
     }
 
-    /// Load metadata for a remote chain: (genesis_timestamp, node_name).
-    pub fn load_remote_chain_meta(&self, node_id: &str) -> Option<(u64, Option<String>)> {
+    /// Load metadata for a remote chain: (genesis_timestamp, node_name, iters_per_step).
+    pub fn load_remote_chain_meta(&self, node_id: &str) -> Option<(u64, Option<String>, Option<usize>)> {
         let key = format!("remote:{node_id}:meta");
         let bytes = self.db.get(key.as_bytes()).ok()??;
         let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         let genesis = v["genesis_timestamp"].as_u64()?;
         let name = v["node_name"].as_str().map(String::from);
-        Some((genesis, name))
+        let iters = v["iters_per_step"].as_u64().map(|i| i as usize);
+        Some((genesis, name, iters))
     }
 }
 

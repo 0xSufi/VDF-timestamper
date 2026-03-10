@@ -18,7 +18,10 @@ use crate::types::*;
 
 /// Maximum blob payload size in bytes (64 KB).
 /// Larger blobs exceed KZG MAX_DEGREE and risk OOM in erasure encoding.
-const MAX_BLOB_BYTES: usize = 64 * 1024;
+pub const MAX_BLOB_BYTES: usize = 64 * 1024;
+
+/// Settlement cache TTL in seconds. Prevents O(all_blobs) recomputation on every request.
+const SETTLEMENT_CACHE_TTL_SECS: u64 = 5;
 
 pub struct AppState {
     pub prover: Mutex<ProverState>,
@@ -33,8 +36,10 @@ pub struct AppState {
     pub p2p_cmd_tx: Option<tokio::sync::mpsc::Sender<P2pCommand>>,
     pub settlement: Mutex<SettlementEngine>,
     pub p2p_stats: Arc<Mutex<P2pStats>>,
-    /// O(1) lookup set for committed blob hashes (avoids O(n) scans during dedup)
-    pub committed_blob_hashes: Mutex<std::collections::HashSet<String>>,
+    /// O(1) lookup for committed blob hashes with bounded memory (LRU eviction).
+    pub committed_blob_hashes: Mutex<lru::LruCache<String, ()>>,
+    /// TTL cache for settlement computation (avoids O(all_blobs) recomputation per request).
+    pub settlement_cache: Mutex<Option<(std::time::Instant, SettlementStatusResponse)>>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -438,20 +443,41 @@ async fn metrics_endpoint() -> String {
 async fn settlement_status(
     State(state): State<Arc<AppState>>,
 ) -> Json<SettlementStatusResponse> {
-    let prover = state.prover.lock().await;
-    let recs = state.step_records.lock().await;
-    let settlement = state.settlement.lock().await;
+    // Check TTL cache first (avoids O(all_blobs) recomputation on every request)
+    {
+        let cache = state.settlement_cache.lock().await;
+        if let Some((ts, ref cached)) = *cache {
+            if ts.elapsed() < std::time::Duration::from_secs(SETTLEMENT_CACHE_TTL_SECS) {
+                return Json(cached.clone());
+            }
+        }
+    }
 
-    let statuses = settlement.compute_settlement(&recs, &state.node_id);
+    // Cache stale — recompute. Acquire each lock briefly, then release.
+    let (genesis, step_count) = {
+        let prover = state.prover.lock().await;
+        (prover.genesis_timestamp, prover.step_count)
+    };
+
+    let recs_snapshot = {
+        let recs = state.step_records.lock().await;
+        recs.clone()
+    };
+
+    let (statuses, chains, delay_k) = {
+        let settlement = state.settlement.lock().await;
+        let s = settlement.compute_settlement(&recs_snapshot, &state.node_id);
+        let c = settlement.chain_summaries(
+            &state.node_id,
+            genesis,
+            &recs_snapshot,
+            Some(&state.node_name),
+        );
+        (s, c, settlement.settlement_delay_k)
+    };
+
     let settled_count = statuses.iter().filter(|s| s.settled).count();
     let pending_count = statuses.iter().filter(|s| !s.settled).count();
-
-    let chains = settlement.chain_summaries(
-        &state.node_id,
-        prover.genesis_timestamp,
-        &recs,
-        Some(&state.node_name),
-    );
 
     let recent_settled: Vec<BlobSettlementStatus> = statuses
         .into_iter()
@@ -460,15 +486,23 @@ async fn settlement_status(
         .take(50)
         .collect();
 
-    Json(SettlementStatusResponse {
+    let response = SettlementStatusResponse {
         local_node_id: state.node_id.clone(),
-        local_chain_height: prover.step_count,
+        local_chain_height: step_count,
         known_chains: chains,
         settled_blob_count: settled_count,
         pending_blob_count: pending_count,
-        settlement_delay_k: settlement.settlement_delay_k,
+        settlement_delay_k: delay_k,
         recent_settled,
-    })
+    };
+
+    // Update cache
+    {
+        let mut cache = state.settlement_cache.lock().await;
+        *cache = Some((std::time::Instant::now(), response.clone()));
+    }
+
+    Json(response)
 }
 
 async fn p2p_status(State(state): State<Arc<AppState>>) -> Json<P2pStatusResponse> {

@@ -62,6 +62,12 @@ fn load_or_generate_keypair(path: &str) -> libp2p::identity::Keypair {
     let kp = libp2p::identity::Keypair::generate_ed25519();
     if let Ok(ed_kp) = kp.clone().try_into_ed25519() {
         let _ = std::fs::write(path, ed_kp.to_bytes());
+        // Restrict key file to owner-only access
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
     }
     kp
 }
@@ -157,6 +163,9 @@ pub async fn spawn_p2p(
     let mut seen_blobs = lru::LruCache::<String, ()>::new(
         NonZeroUsize::new(100_000).unwrap(),
     );
+    let mut seen_steps = lru::LruCache::<String, ()>::new(
+        NonZeroUsize::new(100_000).unwrap(),
+    );
 
     tokio::spawn(async move {
         loop {
@@ -225,6 +234,15 @@ pub async fn spawn_p2p(
                                         }
                                     }
                                     GossipMessage::NewStep(step) => {
+                                        // Dedup: skip if we've already seen this (node, step_number)
+                                        let step_key = format!(
+                                            "{}:{}",
+                                            step.step.node_id.as_deref().unwrap_or(&source),
+                                            step.step.step_number,
+                                        );
+                                        if seen_steps.put(step_key, ()).is_some() {
+                                            continue;
+                                        }
                                         stats.lock().await.steps_received += 1;
                                         crate::metrics::P2P_STEPS_RECEIVED.inc();
                                         let _ = evt_tx.send(

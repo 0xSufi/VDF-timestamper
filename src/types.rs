@@ -71,8 +71,12 @@ pub struct GossipStep {
     pub chain_genesis: u64,
     pub prev_vdf_x: String,
     pub prev_vdf_y: String,
-    #[serde(default)]
+    #[serde(default = "default_iters_per_step")]
     pub iters_per_step: usize,
+}
+
+fn default_iters_per_step() -> usize {
+    1024
 }
 
 // -- Settlement response types --
