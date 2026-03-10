@@ -42,6 +42,85 @@ pub struct StepRecord {
     pub kzg_commitment_hex: Option<String>,
     #[serde(default)]
     pub kzg_vk_hex: Option<String>,
+    /// Node that produced this step (PeerId as base58). None before P2P.
+    #[serde(default)]
+    pub node_id: Option<String>,
+}
+
+// -- Gossip message types --
+
+/// Messages exchanged over the P2P gossip network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum GossipMessage {
+    NewBlob(GossipBlob),
+    NewStep(GossipStep),
+}
+
+/// A blob gossiped to peers for inclusion in their chains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GossipBlob {
+    pub blob_hash: String,
+    pub blob: Blob,
+    pub origin_node: String,
+}
+
+/// A completed VDF step gossiped from a peer's chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GossipStep {
+    pub step: StepRecord,
+    pub chain_genesis: u64,
+    pub prev_vdf_x: String,
+    pub prev_vdf_y: String,
+    #[serde(default)]
+    pub iters_per_step: usize,
+}
+
+// -- Settlement response types --
+
+/// Status of a single blob across all known chains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlobSettlementStatus {
+    pub blob_hash: String,
+    pub sequencer_id: String,
+    pub appearances: Vec<(String, usize)>,
+    pub global_position: Option<usize>,
+    pub settled: bool,
+}
+
+/// Global settlement view across all chains.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettlementStatusResponse {
+    pub local_node_id: String,
+    pub local_chain_height: usize,
+    pub known_chains: Vec<ChainSummary>,
+    pub settled_blob_count: usize,
+    pub pending_blob_count: usize,
+    pub settlement_delay_k: usize,
+    pub recent_settled: Vec<BlobSettlementStatus>,
+}
+
+/// Summary of a known chain (local or remote).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChainSummary {
+    pub node_id: String,
+    pub node_name: Option<String>,
+    pub genesis_timestamp: u64,
+    pub latest_step: usize,
+    pub total_blobs: usize,
+    pub is_local: bool,
+}
+
+/// P2P network status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct P2pStatusResponse {
+    pub node_id: String,
+    pub node_name: String,
+    pub connected_peers: usize,
+    pub known_chains: usize,
+    pub gossip_blobs_sent: u64,
+    pub gossip_blobs_received: u64,
+    pub gossip_steps_sent: u64,
+    pub gossip_steps_received: u64,
 }
 
 // -- API request/response types --

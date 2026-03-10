@@ -174,6 +174,78 @@ impl DataDir {
             v["plaintext"].as_str()?.to_string(),
         ))
     }
+
+    // -- Remote chain persistence for P2P --
+
+    /// Save a step record from a remote node.
+    /// Key format: `remote:{node_id}:step:{step_number:08}`
+    pub fn save_remote_step(&self, node_id: &str, record: &StepRecord) -> Result<(), String> {
+        let key = format!("remote:{node_id}:step:{:08}", record.step_number);
+        let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        self.db
+            .insert(key.as_bytes(), bytes)
+            .map_err(|e| e.to_string())?;
+        self.db.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Load all step records for a remote node, sorted by step number.
+    pub fn load_remote_steps(&self, node_id: &str) -> Vec<StepRecord> {
+        let prefix = format!("remote:{node_id}:step:");
+        self.db
+            .scan_prefix(prefix.as_bytes())
+            .filter_map(|r| r.ok())
+            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .collect()
+    }
+
+    /// List all known remote node IDs.
+    pub fn list_remote_nodes(&self) -> Vec<String> {
+        let mut nodes = std::collections::HashSet::new();
+        for item in self.db.scan_prefix(b"remote:") {
+            if let Ok((key, _)) = item {
+                let key_str = String::from_utf8_lossy(&key);
+                // Key format: remote:{node_id}:step:{num} or remote:{node_id}:meta
+                if let Some(rest) = key_str.strip_prefix("remote:") {
+                    if let Some(node_id) = rest.split(':').next() {
+                        nodes.insert(node_id.to_string());
+                    }
+                }
+            }
+        }
+        nodes.into_iter().collect()
+    }
+
+    /// Save metadata for a remote chain.
+    pub fn save_remote_chain_meta(
+        &self,
+        node_id: &str,
+        genesis_timestamp: u64,
+        node_name: Option<&str>,
+    ) -> Result<(), String> {
+        let key = format!("remote:{node_id}:meta");
+        let meta = serde_json::json!({
+            "node_id": node_id,
+            "genesis_timestamp": genesis_timestamp,
+            "node_name": node_name,
+        });
+        let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
+        self.db
+            .insert(key.as_bytes(), bytes)
+            .map_err(|e| e.to_string())?;
+        self.db.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Load metadata for a remote chain: (genesis_timestamp, node_name).
+    pub fn load_remote_chain_meta(&self, node_id: &str) -> Option<(u64, Option<String>)> {
+        let key = format!("remote:{node_id}:meta");
+        let bytes = self.db.get(key.as_bytes()).ok()??;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let genesis = v["genesis_timestamp"].as_u64()?;
+        let name = v["node_name"].as_str().map(String::from);
+        Some((genesis, name))
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +310,7 @@ mod tests {
             da_original_len: None,
             kzg_commitment_hex: None,
             kzg_vk_hex: None,
+            node_id: None,
         };
         dd.save_step_atomic(&state, &record).unwrap();
 
@@ -273,6 +346,7 @@ mod tests {
                 da_original_len: None,
                 kzg_commitment_hex: None,
                 kzg_vk_hex: None,
+                node_id: None,
             };
             dd.save_step_atomic(&state, &record).unwrap();
         }

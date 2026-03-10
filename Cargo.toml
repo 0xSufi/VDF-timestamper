@@ -47,6 +47,11 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 prometheus = "0.13"
 tlock = "0.0.5"
+libp2p = { version = "0.54", features = [
+    "gossipsub", "mdns", "noise", "tcp", "tokio", "identify", "yamux", "macros"
+] }
+futures = "0.3"
+lru = "0.12"
 
 [dev-dependencies]
 proptest = "1"
