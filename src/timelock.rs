@@ -165,6 +165,12 @@ pub fn timelock_decrypt(
     tlock::decrypt(&mut file_key, tlock_ciphertext, signature)
         .map_err(|e| format!("tlock decrypt: {e}"))?;
 
+    // tlock strips trailing zero bytes from its output, so restore the 16-byte length.
+    // Otherwise about 1 in 256 random file keys would give the wrong AES key.
+    if file_key.len() < 16 {
+        file_key.resize(16, 0);
+    }
+
     // Derive AES key
     let aes_key: [u8; 32] = Sha256::digest(&file_key).into();
 
@@ -444,5 +450,26 @@ mod tests {
 
         assert_eq!(decrypted, data);
         println!("Tlock full roundtrip OK at round {round}");
+    }
+
+    const QUICKNET_PK: &str = "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a";
+    /// Quicknet's beacon signature for round 1000.
+    const ROUND_1000_SIG: &str = "b44679b9a59af2ec876b1a6b1ad52ea9b1615fc3982b19576350f93447cb1125e342b73a8dd2bacbe47e4b6b63ed5e39";
+
+    #[test]
+    fn file_keys_ending_in_zero_bytes_decrypt() {
+        let pk = hex::decode(QUICKNET_PK).unwrap();
+        let sig = hex::decode(ROUND_1000_SIG).unwrap();
+        for zeros in [1, 2, 16] {
+            let mut file_key = [7u8; 16];
+            file_key[16 - zeros..].fill(0);
+            let mut tlock_ct = Vec::new();
+            tlock::encrypt(&mut tlock_ct, &file_key[..], &pk, 1000).unwrap();
+            let aes_key: [u8; 32] = Sha256::digest(file_key).into();
+            let (aes_ct, nonce) = crate::crypto::encrypt(&aes_key, b"hello");
+            let plaintext = timelock_decrypt(&tlock_ct, &aes_ct, &nonce, &sig)
+                .unwrap_or_else(|e| panic!("{zeros} trailing zeros: {e}"));
+            assert_eq!(plaintext, b"hello");
+        }
     }
 }
