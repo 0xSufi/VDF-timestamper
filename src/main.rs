@@ -594,153 +594,178 @@ async fn step_loop(state: Arc<AppState>) {
             }
             std::mem::take(&mut *q)
         };
-
-        let (queue_ids, blobs): (Vec<u64>, Vec<Blob>) =
-            queued.into_iter().map(|q| (q.id, q.blob)).unzip();
-
-        info!(count = blobs.len(), "Processing blobs");
         metrics::BLOB_QUEUE_LENGTH.set(0);
 
-        let mut leaf_hashes: Vec<[u8; 32]> = blobs
-            .iter()
-            .map(|b| merkle::sha256(b.data.as_bytes()))
-            .collect();
-        let root = merkle::merkle_root(&mut leaf_hashes);
-
-        let mut prover = state.prover.lock().await;
-
-        // Capture prev VDF state for gossip
-        let prev_vdf_x = prover::field_to_hex(&prover.vdf_x);
-        let prev_vdf_y = prover::field_to_hex(&prover.vdf_y);
-
-        let step_start = std::time::Instant::now();
-        match prover.prove_step(&root) {
-            Ok(()) => {
-                metrics::VDF_STEP_DURATION.observe(step_start.elapsed().as_secs_f64());
-                metrics::STEPS_TOTAL.inc();
-                metrics::BLOBS_COMMITTED.inc_by(blobs.len() as u64);
-
-                let step_num = prover.step_count - 1;
-
-                // Update committed blob hash index for O(1) dedup
-                {
-                    let blob_hashes: Vec<String> = blobs
-                        .iter()
-                        .map(|b| hex::encode(merkle::sha256(b.data.as_bytes())))
-                        .collect();
-                    let mut committed = state.committed_blob_hashes.lock().await;
-                    for h in blob_hashes {
-                        committed.put(h, ());
-                    }
+        // A step is seconds of CPU and disk work. On a runtime thread it can stall all
+        // network I/O, so it runs on a blocking thread.
+        let s = state.clone();
+        match tokio::task::spawn_blocking(move || process_step(&s, queued)).await {
+            Ok(Some(gossip)) => {
+                if let Some(tx) = &state.p2p_cmd_tx {
+                    let _ = tx.send(P2pCommand::GossipStep(gossip)).await;
                 }
-
-                // KZG erasure-encode the blob batch for data availability
-                let blob_bytes = serde_json::to_vec(&blobs).expect("serialize blobs");
-                let original_len = blob_bytes.len();
-                let encoded = match state.kzg_params.encode(&blob_bytes) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        error!(error = %e, "KZG encode failed, falling back to RS");
-                        let chunks = erasure::encode(&blob_bytes);
-                        let chunk_hashes: Vec<[u8; 32]> =
-                            chunks.iter().map(|c| merkle::sha256(c)).collect();
-                        let chunk_tree = merkle::MerkleTree::build(&chunk_hashes);
-                        let chunk_root = chunk_tree.root();
-                        if let Err(e) = state.data.save_chunks(step_num, &chunks) {
-                            error!(error = %e, "Failed to save chunks");
-                        }
-                        metrics::DA_CHUNKS_ENCODED.inc_by(chunks.len() as u64);
-                        let record = StepRecord {
-                            step_number: step_num,
-                            vdf_x: prover::field_to_hex(&prover.vdf_x),
-                            vdf_y: prover::field_to_hex(&prover.vdf_y),
-                            merkle_root: hex::encode(root),
-                            blobs: blobs.clone(),
-                            created_at: now(),
-                            da_chunk_root: Some(hex::encode(chunk_root)),
-                            da_total_chunks: Some(chunks.len()),
-                            da_data_chunks: Some(erasure::DATA_SHARDS),
-                            da_original_len: Some(original_len),
-                            kzg_commitment_hex: None,
-                            kzg_vk_hex: None,
-                            node_id: Some(state.node_id.clone()),
-                        };
-                        save_step_or_exit(&state, &prover, &record, &queue_ids);
-                        gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
-                        state.step_records.lock().await.push(record);
-                        info!(step = prover.step_count, blobs = blobs.len(), "Step complete (RS fallback)");
-                        continue;
-                    }
-                };
-
-                metrics::DA_CHUNKS_ENCODED.inc_by(encoded.n_total as u64);
-
-                // Merkle tree over KZG chunks
-                let chunk_hashes: Vec<[u8; 32]> =
-                    encoded.chunks.iter().map(|c| merkle::sha256(c)).collect();
-                let chunk_tree = merkle::MerkleTree::build(&chunk_hashes);
-                let chunk_root = chunk_tree.root();
-
-                // Save chunks + KZG proofs + eval points to disk
-                if let Err(e) = state.data.save_chunks(step_num, &encoded.chunks) {
-                    error!(error = %e, "Failed to save chunks");
-                }
-                for (i, (proof, eval_pt)) in encoded
-                    .kzg_proofs
-                    .iter()
-                    .zip(encoded.eval_points.iter())
-                    .enumerate()
-                {
-                    if let Err(e) = state.data.save_kzg_proof(step_num, i, proof) {
-                        error!(error = %e, chunk = i, "Failed to save KZG proof");
-                    }
-                    if let Err(e) = state.data.save_kzg_eval_point(step_num, i, eval_pt) {
-                        error!(error = %e, chunk = i, "Failed to save eval point");
-                    }
-                }
-
-                let record = StepRecord {
-                    step_number: step_num,
-                    vdf_x: prover::field_to_hex(&prover.vdf_x),
-                    vdf_y: prover::field_to_hex(&prover.vdf_y),
-                    merkle_root: hex::encode(root),
-                    blobs: blobs.clone(),
-                    created_at: now(),
-                    da_chunk_root: Some(hex::encode(chunk_root)),
-                    da_total_chunks: Some(encoded.n_total),
-                    da_data_chunks: Some(encoded.n_data),
-                    da_original_len: Some(original_len),
-                    kzg_commitment_hex: Some(hex::encode(&encoded.commitment)),
-                    kzg_vk_hex: Some(hex::encode(&encoded.vk)),
-                    node_id: Some(state.node_id.clone()),
-                };
-
-                save_step_or_exit(&state, &prover, &record, &queue_ids);
-
-                // Gossip step to peers
-                gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
-
-                state.step_records.lock().await.push(record);
-                info!(
-                    step = prover.step_count,
-                    blobs = blobs.len(),
-                    da_chunks = encoded.n_total,
-                    "Step complete"
-                );
             }
+            Ok(None) => {}
             Err(e) => {
-                error!(error = %e, "Step failed");
-                metrics::PROOF_VERIFY_FAILURES.inc();
-                let mut q = state.blob_queue.lock().await;
-                let mut returned: Vec<QueuedBlob> = queue_ids
-                    .into_iter()
-                    .zip(blobs)
-                    .map(|(id, blob)| QueuedBlob { id, blob })
-                    .collect();
-                returned.append(&mut *q);
-                *q = returned;
+                // Without this the server would keep accepting blobs but never commit them.
+                error!(
+                    error = %e,
+                    "Step processing crashed, stopping. Uncommitted blobs are still queued on disk."
+                );
+                std::process::exit(1);
             }
         }
+    }
+}
+
+/// Commit one batch of blobs as a new step. Blocking: call it off the async runtime.
+///
+/// Returns the step to gossip if P2P is enabled. If proving fails, the blobs go back to
+/// the front of the queue.
+fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep> {
+    let (queue_ids, blobs): (Vec<u64>, Vec<Blob>) =
+        queued.into_iter().map(|q| (q.id, q.blob)).unzip();
+    info!(count = blobs.len(), "Processing blobs");
+
+    let mut leaf_hashes: Vec<[u8; 32]> = blobs
+        .iter()
+        .map(|b| merkle::sha256(b.data.as_bytes()))
+        .collect();
+    let root = merkle::merkle_root(&mut leaf_hashes);
+
+    // Encoding is the slow part, so do it before taking the prover lock, which /status and
+    // other endpoints need. Only this loop adds steps, so the step number can't change.
+    let step_num = state.prover.blocking_lock().step_count;
+    let da = encode_and_save_chunks(state, step_num, &blobs);
+
+    let mut prover = state.prover.blocking_lock();
+
+    // Capture prev VDF state for gossip
+    let prev_vdf_x = prover::field_to_hex(&prover.vdf_x);
+    let prev_vdf_y = prover::field_to_hex(&prover.vdf_y);
+
+    let step_start = Instant::now();
+    if let Err(e) = prover.prove_step(&root) {
+        error!(error = %e, "Step failed");
+        metrics::PROOF_VERIFY_FAILURES.inc();
+        let mut q = state.blob_queue.blocking_lock();
+        let mut returned: Vec<QueuedBlob> = queue_ids
+            .into_iter()
+            .zip(blobs)
+            .map(|(id, blob)| QueuedBlob { id, blob })
+            .collect();
+        returned.append(&mut *q);
+        *q = returned;
+        metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+        return None;
+    }
+    metrics::VDF_STEP_DURATION.observe(step_start.elapsed().as_secs_f64());
+    metrics::STEPS_TOTAL.inc();
+    metrics::BLOBS_COMMITTED.inc_by(blobs.len() as u64);
+    metrics::DA_CHUNKS_ENCODED.inc_by(da.total_chunks as u64);
+
+    // Update committed blob hash index for O(1) dedup
+    {
+        let mut committed = state.committed_blob_hashes.blocking_lock();
+        for b in &blobs {
+            committed.put(hex::encode(merkle::sha256(b.data.as_bytes())), ());
+        }
+    }
+
+    let blob_count = blobs.len();
+    let record = StepRecord {
+        step_number: step_num,
+        vdf_x: prover::field_to_hex(&prover.vdf_x),
+        vdf_y: prover::field_to_hex(&prover.vdf_y),
+        merkle_root: hex::encode(root),
+        blobs,
+        created_at: now(),
+        da_chunk_root: Some(hex::encode(da.chunk_root)),
+        da_total_chunks: Some(da.total_chunks),
+        da_data_chunks: Some(da.data_chunks),
+        da_original_len: Some(da.original_len),
+        kzg_commitment_hex: da.kzg_commitment_hex,
+        kzg_vk_hex: da.kzg_vk_hex,
+        node_id: Some(state.node_id.clone()),
+    };
+    save_step_or_exit(state, &prover, &record, &queue_ids);
+
+    let gossip = state.p2p_cmd_tx.is_some().then(|| GossipStep {
+        step: record.clone(),
+        chain_genesis: prover.genesis_timestamp,
+        prev_vdf_x,
+        prev_vdf_y,
+        iters_per_step: prover.iters,
+    });
+    state.step_records.blocking_lock().push(record);
+    info!(
+        step = prover.step_count,
+        blobs = blob_count,
+        da_chunks = da.total_chunks,
+        "Step complete"
+    );
+    gossip
+}
+
+/// Data-availability details of an encoded blob batch.
+struct DaInfo {
+    chunk_root: [u8; 32],
+    total_chunks: usize,
+    data_chunks: usize,
+    original_len: usize,
+    kzg_commitment_hex: Option<String>,
+    kzg_vk_hex: Option<String>,
+}
+
+/// Erasure-code a blob batch and save its chunks. Uses KZG, or plain Reed-Solomon if the
+/// batch is too large for the KZG parameters.
+fn encode_and_save_chunks(state: &AppState, step_num: usize, blobs: &[Blob]) -> DaInfo {
+    let blob_bytes = serde_json::to_vec(blobs).expect("serialize blobs");
+    let save_chunks = |chunks: &[Vec<u8>]| {
+        if let Err(e) = state.data.save_chunks(step_num, chunks) {
+            error!(error = %e, "Failed to save chunks");
+        }
+        let hashes: Vec<[u8; 32]> = chunks.iter().map(|c| merkle::sha256(c)).collect();
+        merkle::MerkleTree::build(&hashes).root()
+    };
+
+    let encoded = match state.kzg_params.encode(&blob_bytes) {
+        Ok(e) => e,
+        Err(e) => {
+            error!(error = %e, "KZG encode failed, falling back to RS");
+            let chunks = erasure::encode(&blob_bytes);
+            return DaInfo {
+                chunk_root: save_chunks(&chunks),
+                total_chunks: chunks.len(),
+                data_chunks: erasure::DATA_SHARDS,
+                original_len: blob_bytes.len(),
+                kzg_commitment_hex: None,
+                kzg_vk_hex: None,
+            };
+        }
+    };
+
+    let chunk_root = save_chunks(&encoded.chunks);
+    for (i, (proof, eval_pt)) in encoded
+        .kzg_proofs
+        .iter()
+        .zip(encoded.eval_points.iter())
+        .enumerate()
+    {
+        if let Err(e) = state.data.save_kzg_proof(step_num, i, proof) {
+            error!(error = %e, chunk = i, "Failed to save KZG proof");
+        }
+        if let Err(e) = state.data.save_kzg_eval_point(step_num, i, eval_pt) {
+            error!(error = %e, chunk = i, "Failed to save eval point");
+        }
+    }
+    DaInfo {
+        chunk_root,
+        total_chunks: encoded.n_total,
+        data_chunks: encoded.n_data,
+        original_len: blob_bytes.len(),
+        kzg_commitment_hex: Some(hex::encode(&encoded.commitment)),
+        kzg_vk_hex: Some(hex::encode(&encoded.vk)),
     }
 }
 
@@ -766,25 +791,6 @@ fn save_step_or_exit(
              committed after a restart."
         );
         std::process::exit(1);
-    }
-}
-
-async fn gossip_step(
-    state: &Arc<AppState>,
-    record: &StepRecord,
-    prev_vdf_x: &str,
-    prev_vdf_y: &str,
-    prover: &ProverState,
-) {
-    if let Some(tx) = &state.p2p_cmd_tx {
-        let gossip = GossipStep {
-            step: record.clone(),
-            chain_genesis: prover.genesis_timestamp,
-            prev_vdf_x: prev_vdf_x.to_string(),
-            prev_vdf_y: prev_vdf_y.to_string(),
-            iters_per_step: prover.iters,
-        };
-        let _ = tx.send(P2pCommand::GossipStep(gossip)).await;
     }
 }
 
