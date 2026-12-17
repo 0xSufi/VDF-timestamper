@@ -1,20 +1,39 @@
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
 use libp2p::{
-    gossipsub, identify, mdns, noise,
+    core::ConnectedPoint,
+    gossipsub, identify, mdns,
+    multiaddr::Protocol,
+    noise,
+    request_response::{self, ProtocolSupport, ResponseChannel},
     swarm::{NetworkBehaviour, SwarmEvent},
-    tcp, yamux, Multiaddr, PeerId, SwarmBuilder,
+    tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder,
 };
 use tokio::sync::{mpsc, Mutex};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::types::{GossipBlob, GossipMessage, GossipStep};
+use crate::sync::SyncEvent;
+use crate::types::{GossipBlob, GossipMessage, GossipStep, StepsRequest, StepsResponse};
 
 const BLOB_TOPIC: &str = "/vdf/blobs/v1";
 const STEP_TOPIC: &str = "/vdf/steps/v1";
+const STEPS_PROTOCOL: StreamProtocol = StreamProtocol::new("/vdf-timestamper/steps/1");
+
+/// Sent through identify. Other libp2p software, such as IPFS, can connect through mDNS;
+/// this tells our peers apart.
+const IDENTIFY_PROTOCOL: &str = "/vdf-timestamper/1.0.0";
+
+/// How long a request for a peer's steps may take.
+const STEPS_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often to redial bootstrap peers we aren't connected to.
+const REDIAL_INTERVAL: Duration = Duration::from_secs(30);
+/// Close connections unused for this long. Longer than the catch-up interval, so peers
+/// outside the gossip mesh stay connected.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct P2pConfig {
     pub listen_port: u16,
@@ -26,13 +45,19 @@ pub struct P2pConfig {
 pub enum P2pCommand {
     GossipBlob(GossipBlob),
     GossipStep(GossipStep),
+    RequestSteps {
+        peer: PeerId,
+        from_step: usize,
+    },
+    RespondSteps {
+        channel: ResponseChannel<StepsResponse>,
+        response: StepsResponse,
+    },
 }
 
 pub enum P2pEvent {
     ReceivedBlob(GossipBlob, String),   // (blob, source_peer_id_base58)
-    ReceivedStep(GossipStep, String),   // (step, source_peer_id_base58)
-    PeerConnected(PeerId),
-    PeerDisconnected(PeerId),
+    ReceivedStep(GossipStep, PeerId),   // (step, source peer)
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +74,7 @@ struct VdfBehaviour {
     gossipsub: gossipsub::Behaviour,
     mdns: mdns::tokio::Behaviour,
     identify: identify::Behaviour,
+    steps: request_response::json::Behaviour<StepsRequest, StepsResponse>,
 }
 
 fn load_or_generate_keypair(path: &str) -> libp2p::identity::Keypair {
@@ -72,10 +98,19 @@ fn load_or_generate_keypair(path: &str) -> libp2p::identity::Keypair {
     kp
 }
 
-/// Spawn the P2P gossip network. Returns (command_sender, event_receiver, peer_id_string).
+/// A multiaddr without its trailing peer id, for comparing addresses.
+fn without_peer_id(addr: &Multiaddr) -> Multiaddr {
+    addr.iter()
+        .filter(|p| !matches!(p, Protocol::P2p(_)))
+        .collect()
+}
+
+/// Spawn the P2P network. Connection changes and catch-up messages go to `sync_tx`.
+/// Returns (command_sender, event_receiver, peer_id_string).
 pub async fn spawn_p2p(
     config: P2pConfig,
     stats: Arc<Mutex<P2pStats>>,
+    sync_tx: mpsc::Sender<SyncEvent>,
 ) -> Result<(mpsc::Sender<P2pCommand>, mpsc::Receiver<P2pEvent>, String), String> {
     let keypair = load_or_generate_keypair(&config.keypair_path);
     let peer_id = PeerId::from(keypair.public());
@@ -111,17 +146,24 @@ pub async fn spawn_p2p(
             )?;
 
             let identify = identify::Behaviour::new(identify::Config::new(
-                "/vdf-timestamper/1.0.0".to_string(),
+                IDENTIFY_PROTOCOL.to_string(),
                 key.public(),
             ));
+
+            let steps = request_response::json::Behaviour::new(
+                [(STEPS_PROTOCOL, ProtocolSupport::Full)],
+                request_response::Config::default().with_request_timeout(STEPS_REQUEST_TIMEOUT),
+            );
 
             Ok(VdfBehaviour {
                 gossipsub,
                 mdns,
                 identify,
+                steps,
             })
         })
         .map_err(|e| format!("behaviour: {e}"))?
+        .with_swarm_config(|c| c.with_idle_connection_timeout(IDLE_TIMEOUT))
         .build();
 
     // Subscribe to topics
@@ -167,11 +209,46 @@ pub async fn spawn_p2p(
         NonZeroUsize::new(100_000).unwrap(),
     );
 
+    let bootstrap_addrs: Vec<Multiaddr> = config
+        .bootstrap_peers
+        .iter()
+        .filter_map(|a| a.parse().ok())
+        .collect();
+
     tokio::spawn(async move {
+        // Connected peers running this software
+        let mut peers: HashSet<PeerId> = HashSet::new();
+        // Which peer answered at each bootstrap address
+        let mut bootstrap_peers: HashMap<Multiaddr, PeerId> = HashMap::new();
+        let mut redial = tokio::time::interval_at(
+            tokio::time::Instant::now() + REDIAL_INTERVAL,
+            REDIAL_INTERVAL,
+        );
         loop {
             tokio::select! {
+                _ = redial.tick() => {
+                    for addr in &bootstrap_addrs {
+                        let connected = bootstrap_peers
+                            .get(&without_peer_id(addr))
+                            .is_some_and(|peer| swarm.is_connected(peer));
+                        if !connected {
+                            debug!(addr = %addr, "Redialing bootstrap peer");
+                            let _ = swarm.dial(addr.clone());
+                        }
+                    }
+                }
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
+                        P2pCommand::RequestSteps { peer, from_step } => {
+                            swarm
+                                .behaviour_mut()
+                                .steps
+                                .send_request(&peer, StepsRequest { from_step });
+                        }
+                        P2pCommand::RespondSteps { channel, response } => {
+                            // Fails only if the peer has gone; it will ask again
+                            let _ = swarm.behaviour_mut().steps.send_response(channel, response);
+                        }
                         P2pCommand::GossipBlob(blob) => {
                             let msg = GossipMessage::NewBlob(blob);
                             if let Ok(bytes) = serde_json::to_vec(&msg) {
@@ -213,13 +290,11 @@ pub async fn spawn_p2p(
                         )) => {
                             // In Strict mode, source is the verified PeerId
                             // of the original publisher (not relayer)
-                            let source = match message.source {
-                                Some(pid) => pid.to_base58(),
-                                None => {
-                                    warn!("Gossip message without source, rejecting");
-                                    continue;
-                                }
+                            let Some(source_peer) = message.source else {
+                                warn!("Gossip message without source, rejecting");
+                                continue;
                             };
+                            let source = source_peer.to_base58();
                             if let Ok(gossip_msg) = serde_json::from_slice::<GossipMessage>(
                                 &message.data,
                             ) {
@@ -246,7 +321,7 @@ pub async fn spawn_p2p(
                                         stats.lock().await.steps_received += 1;
                                         crate::metrics::P2P_STEPS_RECEIVED.inc();
                                         let _ = evt_tx.send(
-                                            P2pEvent::ReceivedStep(step, source),
+                                            P2pEvent::ReceivedStep(step, source_peer),
                                         ).await;
                                     }
                                 }
@@ -258,13 +333,6 @@ pub async fn spawn_p2p(
                             for (peer_id, addr) in peers {
                                 info!(peer = %peer_id, addr = %addr, "mDNS discovered peer");
                                 swarm.behaviour_mut().gossipsub.add_explicit_peer(&peer_id);
-                                let mut s = stats.lock().await;
-                                s.connected_peers += 1;
-                                crate::metrics::P2P_PEERS_CONNECTED.set(
-                                    s.connected_peers as i64,
-                                );
-                                drop(s);
-                                let _ = evt_tx.send(P2pEvent::PeerConnected(peer_id)).await;
                             }
                         }
                         SwarmEvent::Behaviour(VdfBehaviourEvent::Mdns(
@@ -273,15 +341,61 @@ pub async fn spawn_p2p(
                             for (peer_id, _) in peers {
                                 info!(peer = %peer_id, "mDNS peer expired");
                                 swarm.behaviour_mut().gossipsub.remove_explicit_peer(&peer_id);
-                                let mut s = stats.lock().await;
-                                s.connected_peers = s.connected_peers.saturating_sub(1);
-                                crate::metrics::P2P_PEERS_CONNECTED.set(
-                                    s.connected_peers as i64,
-                                );
-                                drop(s);
-                                let _ = evt_tx.send(
-                                    P2pEvent::PeerDisconnected(peer_id),
-                                ).await;
+                            }
+                        }
+                        SwarmEvent::Behaviour(VdfBehaviourEvent::Steps(event)) => {
+                            let event = match event {
+                                request_response::Event::Message { peer, message } => match message {
+                                    request_response::Message::Request { request, channel, .. } => {
+                                        SyncEvent::Request {
+                                            peer,
+                                            from_step: request.from_step,
+                                            channel,
+                                        }
+                                    }
+                                    request_response::Message::Response { response, .. } => {
+                                        SyncEvent::Response { peer, response }
+                                    }
+                                },
+                                request_response::Event::OutboundFailure { peer, error, .. } => {
+                                    debug!(peer = %peer, error = %error, "Step request failed");
+                                    SyncEvent::RequestFailed(peer)
+                                }
+                                request_response::Event::InboundFailure { peer, error, .. } => {
+                                    debug!(peer = %peer, error = %error, "Failed to answer step request");
+                                    continue;
+                                }
+                                request_response::Event::ResponseSent { .. } => continue,
+                            };
+                            let _ = sync_tx.send(event).await;
+                        }
+                        SwarmEvent::ConnectionEstablished {
+                            peer_id,
+                            endpoint: ConnectedPoint::Dialer { address, .. },
+                            ..
+                        } => {
+                            let address = without_peer_id(&address);
+                            if bootstrap_addrs.iter().any(|a| without_peer_id(a) == address) {
+                                bootstrap_peers.insert(address, peer_id);
+                            }
+                        }
+                        SwarmEvent::Behaviour(VdfBehaviourEvent::Identify(
+                            identify::Event::Received { peer_id, info, .. },
+                        )) => {
+                            if info.protocol_version == IDENTIFY_PROTOCOL
+                                && swarm.is_connected(&peer_id)
+                                && peers.insert(peer_id)
+                            {
+                                info!(peer = %peer_id, "Peer connected");
+                                set_peer_count(&stats, peers.len()).await;
+                                let _ = sync_tx.send(SyncEvent::Connected(peer_id)).await;
+                            }
+                        }
+                        SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                            if peers.remove(&peer_id) {
+                                info!(peer = %peer_id, "Peer disconnected");
+                                set_peer_count(&stats, peers.len()).await;
+                                let _ = sync_tx.send(SyncEvent::Disconnected(peer_id)).await;
                             }
                         }
                         SwarmEvent::NewListenAddr { address, .. } => {
@@ -295,4 +409,9 @@ pub async fn spawn_p2p(
     });
 
     Ok((cmd_tx, evt_rx, peer_id_str))
+}
+
+async fn set_peer_count(stats: &Mutex<P2pStats>, count: usize) {
+    stats.lock().await.connected_peers = count;
+    crate::metrics::P2P_PEERS_CONNECTED.set(count as i64);
 }

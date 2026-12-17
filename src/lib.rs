@@ -10,5 +10,6 @@ pub mod persist;
 pub mod prover;
 pub mod rate_limit;
 pub mod settlement;
+pub mod sync;
 pub mod timelock;
 pub mod types;

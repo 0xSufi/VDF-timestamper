@@ -12,11 +12,12 @@ Client                          Server
   |                               |
   |                         [every STEP_INTERVAL seconds]
   |                               |
+  |                               |     (skipped if no blobs are queued)
   |                               |-- compute Merkle root of queued blobs
+  |                               |-- erasure-code the batch with KZG commitments
+  |                               |     (Reed-Solomon 8+8 if it's over ~31 KB)
   |                               |-- run MinRoot VDF (x^{1/5} permutation, N iterations)
   |                               |-- fold into Nova IVC proof (recursive SNARK)
-  |                               |-- RS erasure-encode blob batch (8+8 shards)
-  |                               |-- KZG commit polynomial over chunks
   |                               |-- persist atomically via sled WAL
   |                               |
   |←-- GET /step/{n} -------------|
@@ -61,6 +62,36 @@ Binaries produced:
 STEP_INTERVAL=5 RATE_LIMIT=200 VDF_ITERS=1024 ./target/release/vdf-timestamper
 ```
 
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--http-port` | `3333` | HTTP API port |
+| `--data-path` | `data` | Data directory |
+| `--p2p-port` | `0` | P2P listen port (`0` disables P2P) |
+| `--bootstrap-peers` | none | Comma-separated peer multiaddrs to dial |
+| `--node-name` | random | Human-readable node name |
+| `--settlement-delay` | `6` | Steps before a blob settles by age |
+
+Accepted blobs are saved to disk before the API responds, so they survive a crash. On restart the server replays its saved chain, which takes longer as the chain grows. If the saved chain can't be replayed, the server exits without changing it: restore the data directory from a backup, or use a different `--data-path` to start a new chain.
+
+## Running Multiple Nodes
+
+Each node runs its own VDF chain and shares blobs and steps with its peers over libp2p gossip. Peers on the same local network find each other through mDNS; others need `--bootstrap-peers`.
+
+```bash
+# Node A
+./target/release/vdf-timestamper --http-port 3333 --p2p-port 4001 --node-name a --data-path data-a
+
+# Node B, on another machine or the same one
+./target/release/vdf-timestamper --http-port 3334 --p2p-port 4002 --node-name b --data-path data-b \
+  --bootstrap-peers /ip4/127.0.0.1/tcp/4001
+```
+
+A node that joins late, restarts, or misses a message asks its peers for the steps it lacks: when they connect, when it notices a gap, and every 30 seconds. Each node serves only its own chain, so following a chain needs a direct connection to the node that produces it.
+
+A node re-runs the VDF of every step it receives, and only accepts steps with 512 to 8192 iterations, so keep `VDF_ITERS` in that range when using P2P.
+
+A blob is **settled** once it appears in a strict majority of known chains (at least two), or once every known chain is more than `--settlement-delay` steps past it. Settled blobs get a global position, ordered by earliest step and then by hash. See `/settlement/status` and `/p2p/status`.
+
 ## API
 
 | Endpoint | Method | Description |
@@ -75,6 +106,8 @@ STEP_INTERVAL=5 RATE_LIMIT=200 VDF_ITERS=1024 ./target/release/vdf-timestamper
 | `/proof/export` | GET | Download compressed proof + verifier key |
 | `/step/{n}/chunk/{i}` | GET | DA chunk with Merkle + KZG proofs |
 | `/metrics` | GET | Prometheus metrics |
+| `/settlement/status` | GET | Blob settlement across all known chains |
+| `/p2p/status` | GET | P2P peers and gossip counters |
 
 ## Submitting Blobs
 
@@ -84,10 +117,10 @@ curl -X POST http://localhost:3333/blob \
   -H 'Content-Type: application/json' \
   -d '{"sequencer_id": "seq-1", "data": "hello world"}'
 
-# Using the sequencer client
-./target/release/sequencer --mode plaintext --data "hello world"
-./target/release/sequencer --mode encrypted --data "secret data"
-./target/release/sequencer --mode timelock --data "future reveal" --tlock-delay 10
+# Using the demo client, which sends generated text blobs
+./target/release/sequencer --count 5
+./target/release/sequencer --count 5 --encrypt    # saves keys to keys_<id>.jsonl for /reveal
+./target/release/sequencer --count 5 --timelock --timelock-delay 10
 ```
 
 ## Verification
@@ -103,6 +136,13 @@ curl http://localhost:3333/proof/export -o proof.json
 ```
 
 The compressed proof size and verifier key size are constant regardless of how many VDF steps have been computed (Mercury/ppsnark compression).
+
+## Running the Tests
+
+```bash
+cargo test --release --lib -- --skip drand            # no network needed
+cargo test --release --test tlock_drand_integration   # uses the live drand network
+```
 
 ## Running the Security Validation
 
@@ -123,14 +163,17 @@ The suite tests 6 security properties (P1-P6) with empirical, statistical, and n
 
 ```
 src/
-├── main.rs          Server: step_loop + auto_decrypt_loop
-├── api.rs           Axum REST endpoints (10 routes)
+├── main.rs          Server: step loop, P2P event loop, startup and recovery
+├── api.rs           Axum REST endpoints (12 routes)
 ├── circuit.rs       MinRoot VDF step circuit (generic over Nova Group)
 ├── prover.rs        Nova IVC on BN256/Grumpkin + Mercury/ppsnark compression
-├── persist.rs       sled WAL: atomic batch writes, crash recovery
+├── persist.rs       sled storage: blob queue, atomic step writes, crash recovery
 ├── kzg_da.rs        KZG10 polynomial commitments on BLS12-381
-├── erasure.rs       Reed-Solomon 8+8 erasure coding
-├── timelock.rs      drand quicknet client + tlock encrypt/decrypt
+├── erasure.rs       Reed-Solomon 8+8 erasure coding (for batches too large for KZG)
+├── timelock.rs      drand quicknet client, tlock encrypt/decrypt, auto-decrypt loop
+├── p2p.rs           libp2p gossip network
+├── sync.rs          Catch-up: fetching and verifying missed steps from peers
+├── settlement.rs    Remote chain tracking and global blob ordering
 ├── crypto.rs        AES-256-GCM encrypt/decrypt
 ├── merkle.rs        SHA-256 Merkle tree with inclusion proofs
 ├── types.rs         Shared types (Blob, StepRecord, API types)
@@ -148,8 +191,11 @@ src/
 - **Nova setup** uses `test-utils` feature — not production parameters. Needs real Powers of Tau files.
 - **VDF iterations** default to 1024 (~20ms) — production should use 100K+ for meaningful delay.
 - **Single drand endpoint** (`api.drand.sh`) with no failover.
-
-See [HARDENING.md](HARDENING.md) for the full production roadmap.
+- **Not a clock.** The chain proves ordering and computation, not wall-clock time: it doesn't advance while no blobs are queued, and timestamps are the server's own.
+- **The exported proof doesn't identify the data.** Merkle roots are private inputs to the proof, so checking which blobs it covers also needs the step records.
+- **Equivocation isn't prevented.** Different data gives a different chain, but nothing stops one operator from running two chains.
+- **KZG chunks can be verified but not yet reconstructed.** Reconstruction is only implemented for Reed-Solomon, and the server has no endpoint for it.
+- **New nodes hold back settlement.** Settling by age compares step numbers across chains, so when a new node starts its own chain, older blobs that only other chains hold go back to pending until the new chain is as long as theirs.
 
 ## References
 

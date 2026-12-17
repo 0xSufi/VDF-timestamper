@@ -10,6 +10,7 @@ mod persist;
 mod prover;
 mod rate_limit;
 mod settlement;
+mod sync;
 mod timelock;
 mod types;
 
@@ -24,17 +25,15 @@ use api::AppState;
 use p2p::{P2pCommand, P2pConfig, P2pEvent, P2pStats};
 use persist::{DataDir, QueuedBlob};
 use prover::ProverState;
-use settlement::SettlementEngine;
+use settlement::{RemoteChain, SettlementEngine};
+use sync::{ChainTip, SyncEvent};
 use types::{Blob, GossipBlob, GossipStep, StepRecord};
 
 use clap::Parser;
 
-/// Acceptable iters_per_step range for remote steps.
-/// Peers outside this range are rejected to prevent:
-///   - Fast-forward attacks (iters too low → trivial delay)
-///   - CPU DoS (iters too high → verification takes too long)
-const MIN_ITERS_PER_STEP: usize = 512;
-const MAX_ITERS_PER_STEP: usize = 8192;
+/// Maximum serialized blob data in one step; the rest of the queue goes into the next step.
+/// Keeps every step small enough to send to peers that are catching up.
+const MAX_STEP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum steps a single peer can send per minute before rate limiting.
 const PEER_STEPS_PER_MINUTE: usize = 30;
@@ -74,7 +73,13 @@ async fn main() {
 
     info!("=== VDF Timestamping Server ===");
 
-    let data = DataDir::open(&args.data_path);
+    let data = match DataDir::open(&args.data_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }
+    };
 
     // Recover from disk, or start fresh if nothing was saved. Never start a new
     // chain over saved data that failed to recover: that would destroy it.
@@ -125,6 +130,7 @@ async fn main() {
 
     let mut p2p_cmd_tx = None;
     let mut p2p_evt_rx = None;
+    let (sync_tx, sync_rx) = tokio::sync::mpsc::channel(256);
     let mut node_id = "local".to_string();
 
     if p2p_enabled {
@@ -144,7 +150,7 @@ async fn main() {
             keypair_path,
         };
 
-        match p2p::spawn_p2p(config, p2p_stats.clone()).await {
+        match p2p::spawn_p2p(config, p2p_stats.clone(), sync_tx.clone()).await {
             Ok((tx, rx, peer_id)) => {
                 node_id = peer_id;
                 p2p_cmd_tx = Some(tx);
@@ -163,66 +169,33 @@ async fn main() {
     for remote_node_id in data.list_remote_nodes() {
         if let Some((genesis, name, remote_iters)) = data.load_remote_chain_meta(&remote_node_id) {
             // Use the chain's own iters_per_step for verification, fall back to local
-            let verify_iters = remote_iters.unwrap_or(local_iters);
-            if verify_iters < MIN_ITERS_PER_STEP || verify_iters > MAX_ITERS_PER_STEP {
+            let iters = remote_iters.unwrap_or(local_iters);
+            let saved = data.load_remote_steps(&remote_node_id);
+            let saved_count = saved.len();
+            let (steps, failure) =
+                sync::verify_steps(&remote_node_id, iters, ChainTip::genesis(), saved);
+            if let Some(e) = failure {
+                // The missing steps are fetched again from the peer
                 warn!(
                     node = %remote_node_id,
-                    iters = verify_iters,
-                    "Recovery: remote chain iters out of range — skipping"
+                    kept = steps.len(),
+                    saved = saved_count,
+                    error = %e,
+                    "Recovery: remote chain is only partly valid, truncating"
                 );
-                continue;
             }
-            let chain = settlement_engine.get_or_create_chain(&remote_node_id, genesis, name);
-            let steps = data.load_remote_steps(&remote_node_id);
-            let mut prev_x = String::new();
-            let mut prev_y = String::new();
-            let mut accepted = 0usize;
-            for (i, step) in steps.into_iter().enumerate() {
-                // Re-verify merkle root
-                let mut leaf_hashes: Vec<[u8; 32]> = step
-                    .blobs
-                    .iter()
-                    .map(|b| merkle::sha256(b.data.as_bytes()))
-                    .collect();
-                let recomputed_root = hex::encode(merkle::merkle_root(&mut leaf_hashes));
-                if recomputed_root != step.merkle_root {
-                    warn!(
-                        node = %remote_node_id,
-                        step = i,
-                        "Recovery: merkle root mismatch — truncating chain"
-                    );
-                    break;
-                }
-                // Re-verify VDF if we have prev state
-                if i > 0 {
-                    if let Err(e) = prover::verify_vdf_step(
-                        &prev_x,
-                        &prev_y,
-                        &step.merkle_root,
-                        verify_iters,
-                        &step.vdf_x,
-                        &step.vdf_y,
-                    ) {
-                        warn!(
-                            node = %remote_node_id,
-                            step = i,
-                            error = %e,
-                            "Recovery: VDF verification failed — truncating chain"
-                        );
-                        break;
-                    }
-                }
-                prev_x = step.vdf_x.clone();
-                prev_y = step.vdf_y.clone();
-                chain.steps.push(step);
-                accepted += 1;
+            if steps.is_empty() {
+                continue;
             }
             info!(
                 node = %remote_node_id,
-                steps = accepted,
-                iters = verify_iters,
+                steps = steps.len(),
+                iters,
                 "Recovered and verified remote chain"
             );
+            let mut chain = RemoteChain::new(remote_node_id.clone(), genesis, iters, name);
+            chain.steps = steps;
+            settlement_engine.remote_chains.insert(remote_node_id, chain);
         }
     }
 
@@ -267,8 +240,11 @@ async fn main() {
 
     // P2P event processing loop
     if let Some(evt_rx) = p2p_evt_rx {
-        let s = state.clone();
-        tokio::spawn(async move { p2p_event_loop(s, evt_rx).await });
+        let (s, tx) = (state.clone(), sync_tx.clone());
+        tokio::spawn(async move { p2p_event_loop(s, evt_rx, tx).await });
+        if let Some(cmd_tx) = p2p_cmd_tx {
+            tokio::spawn(sync::sync_loop(state.clone(), cmd_tx, sync_tx, sync_rx));
+        }
     }
 
     let addr = format!("0.0.0.0:{}", args.http_port);
@@ -337,7 +313,11 @@ impl PeerStepRateLimiter {
 }
 
 /// Process incoming P2P events: gossiped blobs and steps from peers.
-async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Receiver<P2pEvent>) {
+async fn p2p_event_loop(
+    state: Arc<AppState>,
+    mut evt_rx: tokio::sync::mpsc::Receiver<P2pEvent>,
+    sync_tx: tokio::sync::mpsc::Sender<SyncEvent>,
+) {
     let mut peer_rate = PeerStepRateLimiter::new();
 
     while let Some(event) = evt_rx.recv().await {
@@ -411,167 +391,98 @@ async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Rec
                 }
             }
             P2pEvent::ReceivedStep(gossip_step, source_peer) => {
-                let step_node = gossip_step
-                    .step
-                    .node_id
-                    .as_deref()
-                    .unwrap_or("unknown");
-                let step_num = gossip_step.step.step_number;
+                let GossipStep {
+                    step,
+                    chain_genesis,
+                    iters_per_step,
+                    ..
+                } = gossip_step;
+                let node_id = source_peer.to_base58();
+                let step_num = step.step_number;
 
                 // Don't process our own steps
-                if step_node == state.node_id {
+                if node_id == state.node_id {
                     continue;
                 }
 
                 // Per-peer rate limiting
-                if !peer_rate.check(&source_peer) {
+                if !peer_rate.check(&node_id) {
                     warn!(
-                        from_node = %step_node,
+                        from_node = %node_id,
                         step = step_num,
                         "Peer step rate limit exceeded — dropping"
                     );
                     continue;
                 }
 
-                // Verify node_id matches authenticated gossipsub source
-                if step_node != source_peer {
-                    warn!(
-                        claimed = %step_node,
-                        actual = %source_peer,
-                        step = step_num,
-                        "Step node_id mismatch — rejecting"
-                    );
-                    continue;
-                }
-
-                // Verify merkle root matches claimed blobs
-                {
-                    let mut leaf_hashes: Vec<[u8; 32]> = gossip_step
-                        .step
-                        .blobs
-                        .iter()
-                        .map(|b| merkle::sha256(b.data.as_bytes()))
-                        .collect();
-                    let recomputed_root = hex::encode(merkle::merkle_root(&mut leaf_hashes));
-                    if recomputed_root != gossip_step.step.merkle_root {
-                        warn!(
-                            from_node = %step_node,
-                            step = step_num,
-                            claimed_root = %gossip_step.step.merkle_root,
-                            computed_root = %recomputed_root,
-                            "Merkle root mismatch — rejecting"
-                        );
-                        continue;
-                    }
-                }
-
-                // Enforce iters_per_step bounds to prevent:
-                //   - Fast-forward attacks (too low → trivial VDF delay)
-                //   - CPU DoS (too high → verification burns CPU for minutes)
-                let iters = gossip_step.iters_per_step;
-                if iters < MIN_ITERS_PER_STEP || iters > MAX_ITERS_PER_STEP {
-                    warn!(
-                        from_node = %step_node,
-                        step = step_num,
-                        iters = iters,
-                        min = MIN_ITERS_PER_STEP,
-                        max = MAX_ITERS_PER_STEP,
-                        "iters_per_step out of acceptable range — rejecting"
-                    );
-                    continue;
-                }
-
-                // Verify VDF computation by re-execution on a blocking thread
-                // to avoid starving the async runtime
-                let prev_x = gossip_step.prev_vdf_x.clone();
-                let prev_y = gossip_step.prev_vdf_y.clone();
-                let merkle_root = gossip_step.step.merkle_root.clone();
-                let claimed_x = gossip_step.step.vdf_x.clone();
-                let claimed_y = gossip_step.step.vdf_y.clone();
-                let vdf_result = tokio::task::spawn_blocking(move || {
-                    prover::verify_vdf_step(
-                        &prev_x,
-                        &prev_y,
-                        &merkle_root,
-                        iters,
-                        &claimed_x,
-                        &claimed_y,
+                let (known, tip) = {
+                    let settlement = state.settlement.lock().await;
+                    (
+                        settlement.check_chain(&node_id, chain_genesis, iters_per_step),
+                        settlement.tip(&node_id),
                     )
-                })
-                .await;
-
-                match vdf_result {
-                    Ok(Ok(())) => {} // VDF verified
-                    Ok(Err(e)) => {
-                        warn!(
-                            from_node = %step_node,
-                            step = step_num,
-                            error = %e,
-                            "VDF verification failed — rejecting"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        error!(
-                            from_node = %step_node,
-                            step = step_num,
-                            error = %e,
-                            "VDF verification task panicked"
-                        );
-                        continue;
-                    }
+                };
+                if let Err(e) = known {
+                    warn!(from_node = %node_id, step = step_num, error = %e, "Rejected gossiped step");
+                    continue;
+                }
+                if step_num < tip.height {
+                    continue; // already have it
+                }
+                if step_num > tip.height {
+                    info!(
+                        from_node = %node_id,
+                        step = step_num,
+                        have = tip.height,
+                        "Missing earlier steps from peer, catching up"
+                    );
+                    // If the channel is full, the periodic catch-up covers it
+                    let _ = sync_tx.try_send(SyncEvent::Behind(source_peer));
+                    continue;
                 }
 
+                // Verification re-runs the VDF, so keep it off the async runtime
+                let id = node_id.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    sync::verify_step(&id, iters_per_step, &tip, &step).map(|()| step)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("verification crashed: {e}")));
+                let step = match verified {
+                    Ok(step) => step,
+                    Err(e) => {
+                        warn!(from_node = %node_id, step = step_num, error = %e, "Rejected gossiped step");
+                        continue;
+                    }
+                };
+
+                {
+                    let mut settlement = state.settlement.lock().await;
+                    if let Err(e) = settlement.append_step(
+                        &node_id,
+                        chain_genesis,
+                        iters_per_step,
+                        step.clone(),
+                    ) {
+                        // Catch-up can add the same step while we verify it
+                        info!(from_node = %node_id, step = step_num, reason = %e, "Gossiped step not added");
+                        continue;
+                    }
+                    metrics::REMOTE_CHAINS_KNOWN.set(settlement.remote_chains.len() as i64);
+                }
                 info!(
-                    from_node = %step_node,
+                    from_node = %node_id,
                     step = step_num,
-                    iters = iters,
+                    iters = iters_per_step,
                     "Received and verified gossiped step"
                 );
-
-                let mut settlement = state.settlement.lock().await;
-                let chain = settlement.get_or_create_chain(
-                    step_node,
-                    gossip_step.chain_genesis,
-                    None,
-                );
-
-                match chain.try_append_step(
-                    gossip_step.step.clone(),
-                    &gossip_step.prev_vdf_x,
-                    &gossip_step.prev_vdf_y,
-                ) {
-                    Ok(()) => {
-                        // Persist to disk
-                        if let Err(e) = state.data.save_remote_step(step_node, &gossip_step.step) {
-                            error!(error = %e, "Failed to save remote step");
-                        }
-                        if let Err(e) = state.data.save_remote_chain_meta(
-                            step_node,
-                            gossip_step.chain_genesis,
-                            None,
-                            Some(gossip_step.iters_per_step),
-                        ) {
-                            error!(error = %e, "Failed to save remote chain meta");
-                        }
-                        metrics::REMOTE_CHAINS_KNOWN
-                            .set(settlement.remote_chains.len() as i64);
-                    }
-                    Err(e) => {
-                        warn!(
-                            from_node = %step_node,
-                            step = step_num,
-                            error = %e,
-                            "Rejected gossiped step (chain continuity)"
-                        );
-                    }
+                if let Err(e) =
+                    state
+                        .data
+                        .save_remote_steps(&node_id, chain_genesis, iters_per_step, &[step])
+                {
+                    error!(error = %e, "Failed to save remote step");
                 }
-            }
-            P2pEvent::PeerConnected(peer_id) => {
-                info!(peer = %peer_id, "Peer connected");
-            }
-            P2pEvent::PeerDisconnected(peer_id) => {
-                info!(peer = %peer_id, "Peer disconnected");
             }
         }
     }
@@ -584,28 +495,35 @@ async fn step_loop(state: Arc<AppState>) {
             .and_then(|s| s.parse().ok())
             .unwrap_or(10),
     );
+    let mut more_queued = false;
     loop {
-        tokio::time::sleep(interval).await;
+        // Work through a backlog without waiting
+        if !more_queued {
+            tokio::time::sleep(interval).await;
+        }
 
         let queued: Vec<QueuedBlob> = {
             let mut q = state.blob_queue.lock().await;
+            more_queued = false;
             if q.is_empty() {
                 continue;
             }
-            std::mem::take(&mut *q)
+            let batch = persist::take_batch(&mut q, MAX_STEP_BYTES);
+            more_queued = !q.is_empty();
+            metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+            batch
         };
-        metrics::BLOB_QUEUE_LENGTH.set(0);
 
         // A step is seconds of CPU and disk work. On a runtime thread it can stall all
         // network I/O, so it runs on a blocking thread.
         let s = state.clone();
         match tokio::task::spawn_blocking(move || process_step(&s, queued)).await {
-            Ok(Some(gossip)) => {
-                if let Some(tx) = &state.p2p_cmd_tx {
+            Ok(Ok(gossip)) => {
+                if let (Some(tx), Some(gossip)) = (&state.p2p_cmd_tx, gossip) {
                     let _ = tx.send(P2pCommand::GossipStep(gossip)).await;
                 }
             }
-            Ok(None) => {}
+            Ok(Err(StepFailed)) => more_queued = false, // wait before retrying
             Err(e) => {
                 // Without this the server would keep accepting blobs but never commit them.
                 error!(
@@ -618,13 +536,19 @@ async fn step_loop(state: Arc<AppState>) {
     }
 }
 
+/// Proving a step failed; its blobs are back in the queue.
+struct StepFailed;
+
 /// Commit one batch of blobs as a new step. Blocking: call it off the async runtime.
 ///
 /// Returns the step to gossip if P2P is enabled. If proving fails, the blobs go back to
 /// the front of the queue.
-fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep> {
-    let (queue_ids, blobs): (Vec<u64>, Vec<Blob>) =
-        queued.into_iter().map(|q| (q.id, q.blob)).unzip();
+fn process_step(
+    state: &AppState,
+    queued: Vec<QueuedBlob>,
+) -> Result<Option<GossipStep>, StepFailed> {
+    let queue_ids: Vec<u64> = queued.iter().map(|q| q.id).collect();
+    let blobs: Vec<Blob> = queued.iter().map(|q| q.blob.clone()).collect();
     info!(count = blobs.len(), "Processing blobs");
 
     let mut leaf_hashes: Vec<[u8; 32]> = blobs
@@ -649,15 +573,11 @@ fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep>
         error!(error = %e, "Step failed");
         metrics::PROOF_VERIFY_FAILURES.inc();
         let mut q = state.blob_queue.blocking_lock();
-        let mut returned: Vec<QueuedBlob> = queue_ids
-            .into_iter()
-            .zip(blobs)
-            .map(|(id, blob)| QueuedBlob { id, blob })
-            .collect();
+        let mut returned = queued;
         returned.append(&mut *q);
         *q = returned;
         metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-        return None;
+        return Err(StepFailed);
     }
     metrics::VDF_STEP_DURATION.observe(step_start.elapsed().as_secs_f64());
     metrics::STEPS_TOTAL.inc();
@@ -704,7 +624,7 @@ fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep>
         da_chunks = da.total_chunks,
         "Step complete"
     );
-    gossip
+    Ok(gossip)
 }
 
 /// Data-availability details of an encoded blob batch.

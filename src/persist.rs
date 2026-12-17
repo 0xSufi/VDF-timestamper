@@ -14,6 +14,22 @@ use crate::types::{Blob, StepRecord};
 pub struct QueuedBlob {
     pub id: u64,
     pub blob: Blob,
+    /// Serialized size in bytes
+    pub size: usize,
+}
+
+/// Take blobs from the front of the queue, up to `max_bytes` in total but at least one.
+pub fn take_batch(queue: &mut Vec<QueuedBlob>, max_bytes: usize) -> Vec<QueuedBlob> {
+    let mut bytes = 0;
+    let fits = queue
+        .iter()
+        .take_while(|q| {
+            bytes += q.size;
+            bytes <= max_bytes
+        })
+        .count();
+    let rest = queue.split_off(fits.max(1).min(queue.len()));
+    std::mem::replace(queue, rest)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,28 +61,20 @@ pub struct DataDir {
 }
 
 impl DataDir {
-    pub fn open(path: &str) -> Self {
+    pub fn open(path: &str) -> Result<Self, String> {
         let base = PathBuf::from(path);
-        if let Err(e) = fs::create_dir_all(&base) {
-            eprintln!("FATAL: failed to create data directory '{path}': {e}");
-            std::process::exit(1);
-        }
-        let db = match sled::open(base.join("db")) {
-            Ok(db) => db,
-            Err(e) => {
-                eprintln!("FATAL: failed to open database at '{path}/db': {e}");
-                eprintln!("Hint: if another instance is running, stop it first.");
-                std::process::exit(1);
-            }
-        };
-        let queue = match db.open_tree("blob_queue") {
-            Ok(queue) => queue,
-            Err(e) => {
-                eprintln!("FATAL: failed to open blob queue at '{path}/db': {e}");
-                std::process::exit(1);
-            }
-        };
-        DataDir { db, queue, base }
+        fs::create_dir_all(&base)
+            .map_err(|e| format!("failed to create data directory '{path}': {e}"))?;
+        let db = sled::open(base.join("db")).map_err(|e| {
+            format!(
+                "failed to open database at '{path}/db': {e}. \
+                 If another instance is running, stop it first."
+            )
+        })?;
+        let queue = db
+            .open_tree("blob_queue")
+            .map_err(|e| format!("failed to open blob queue at '{path}/db': {e}"))?;
+        Ok(DataDir { db, queue, base })
     }
 
     /// Save chain state + step record, and drop the step's blobs from the on-disk queue,
@@ -114,6 +122,7 @@ impl DataDir {
         let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
         let id = self.db.generate_id().map_err(|e| e.to_string())?;
         let key = id.to_be_bytes();
+        let size = bytes.len();
         self.queue
             .insert(key, bytes)
             .map_err(|e| e.to_string())?;
@@ -122,7 +131,7 @@ impl DataDir {
             let _ = self.queue.remove(key);
             return Err(e.to_string());
         }
-        Ok(QueuedBlob { id, blob })
+        Ok(QueuedBlob { id, blob, size })
     }
 
     /// Load blobs accepted but not yet committed, oldest first.
@@ -138,7 +147,11 @@ impl DataDir {
                 );
                 let blob = serde_json::from_slice(&value)
                     .map_err(|e| format!("parse queued blob {id}: {e}"))?;
-                Ok(QueuedBlob { id, blob })
+                Ok(QueuedBlob {
+                    id,
+                    blob,
+                    size: value.len(),
+                })
             })
             .collect()
     }
@@ -264,14 +277,33 @@ impl DataDir {
 
     // -- Remote chain persistence for P2P --
 
-    /// Save a step record from a remote node.
+    /// Save steps of a remote node's chain, along with the chain's metadata.
     /// Key format: `remote:{node_id}:step:{step_number:08}`
-    pub fn save_remote_step(&self, node_id: &str, record: &StepRecord) -> Result<(), String> {
-        let key = format!("remote:{node_id}:step:{:08}", record.step_number);
-        let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-        self.db
-            .insert(key.as_bytes(), bytes)
-            .map_err(|e| e.to_string())?;
+    pub fn save_remote_steps(
+        &self,
+        node_id: &str,
+        genesis_timestamp: u64,
+        iters_per_step: usize,
+        records: &[StepRecord],
+    ) -> Result<(), String> {
+        let mut batch = sled::Batch::default();
+        let meta = serde_json::json!({
+            "node_id": node_id,
+            "genesis_timestamp": genesis_timestamp,
+            "node_name": null,
+            "iters_per_step": iters_per_step,
+        });
+        batch.insert(
+            format!("remote:{node_id}:meta").as_bytes(),
+            serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
+        );
+        for record in records {
+            batch.insert(
+                format!("remote:{node_id}:step:{:08}", record.step_number).as_bytes(),
+                serde_json::to_vec(record).map_err(|e| e.to_string())?,
+            );
+        }
+        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
         self.db.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -303,29 +335,6 @@ impl DataDir {
         nodes.into_iter().collect()
     }
 
-    /// Save metadata for a remote chain.
-    pub fn save_remote_chain_meta(
-        &self,
-        node_id: &str,
-        genesis_timestamp: u64,
-        node_name: Option<&str>,
-        iters_per_step: Option<usize>,
-    ) -> Result<(), String> {
-        let key = format!("remote:{node_id}:meta");
-        let meta = serde_json::json!({
-            "node_id": node_id,
-            "genesis_timestamp": genesis_timestamp,
-            "node_name": node_name,
-            "iters_per_step": iters_per_step,
-        });
-        let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        self.db
-            .insert(key.as_bytes(), bytes)
-            .map_err(|e| e.to_string())?;
-        self.db.flush().map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     /// Load metadata for a remote chain: (genesis_timestamp, node_name, iters_per_step).
     pub fn load_remote_chain_meta(&self, node_id: &str) -> Option<(u64, Option<String>, Option<usize>)> {
         let key = format!("remote:{node_id}:meta");
@@ -347,7 +356,22 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = format!("/tmp/vdf-sled-test-{}-{}", std::process::id(), n);
-        DataDir::open(&path)
+        DataDir::open(&path).unwrap()
+    }
+
+    /// Close and reopen a data directory. Retries because sled can release its file lock
+    /// slightly after the last handle is dropped.
+    fn reopen(dd: DataDir) -> DataDir {
+        let path = dd.base.to_str().unwrap().to_string();
+        drop(dd);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match DataDir::open(&path) {
+                Ok(dd) => return dd,
+                Err(e) if std::time::Instant::now() > deadline => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
     }
 
     #[test]
@@ -464,12 +488,10 @@ mod tests {
     #[test]
     fn queued_blobs_survive_reopen_until_committed() {
         let dd = tmp_data_dir();
-        let path = dd.base.to_str().unwrap().to_string();
         let a = dd.enqueue_blob(test_blob("a")).unwrap();
         let b = dd.enqueue_blob(test_blob("b")).unwrap();
-        drop(dd);
 
-        let dd = DataDir::open(&path);
+        let dd = reopen(dd);
         let queue = dd.load_queue().unwrap();
         let data: Vec<_> = queue.iter().map(|q| q.blob.data.as_str()).collect();
         assert_eq!(data, ["a", "b"]);
@@ -498,9 +520,8 @@ mod tests {
             node_id: None,
         };
         dd.save_step_atomic(&state, &record, &[a.id]).unwrap();
-        drop(dd);
 
-        let dd = DataDir::open(&path);
+        let dd = reopen(dd);
         let queue = dd.load_queue().unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, b.id);
@@ -569,5 +590,25 @@ mod tests {
             .map(|b| b.data)
             .collect();
         assert_eq!(saved.len(), WRITERS * PER_WRITER);
+    }
+
+    #[test]
+    fn take_batch_respects_size_and_order() {
+        let mut queue: Vec<QueuedBlob> = [40, 40, 40, 500, 10]
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| QueuedBlob {
+                id: i as u64,
+                blob: test_blob("x"),
+                size,
+            })
+            .collect();
+        let mut batches = Vec::new();
+        while !queue.is_empty() {
+            let batch = take_batch(&mut queue, 100);
+            batches.push(batch.iter().map(|q| q.id).collect::<Vec<_>>());
+        }
+        // The oversized blob still gets a batch of its own
+        assert_eq!(batches, [vec![0, 1], vec![2], vec![3], vec![4]]);
     }
 }
