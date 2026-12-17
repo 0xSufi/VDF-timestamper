@@ -25,6 +25,10 @@ const SERVER_BIN: &str = "./target/release/vdf-timestamper";
 const DEFAULT_URL: &str = "http://localhost:3333";
 const NUM_BIDDERS: usize = 50;
 
+/// Data directory for servers started over SSH, relative to ~/vdf-timestamper.
+/// Wiped on every restart, so it must not be the server's default ("data").
+const REMOTE_DATA_DIR: &str = "adversarial-sim-data";
+
 static BASE_URL: OnceLock<String> = OnceLock::new();
 
 fn base_url() -> &'static str {
@@ -1559,14 +1563,18 @@ fn print_report(
 // ─── Main orchestrator ──────────────────────────────────────────────────────
 
 /// Restart remote server via SSH with given env vars.
-/// Runs: killall vdf-timestamper; rm -rf data; RATE_LIMIT=X STEP_INTERVAL=Y ./vdf-timestamper
+/// Runs: killall vdf-timestamper; rm -rf REMOTE_DATA_DIR;
+/// RATE_LIMIT=X STEP_INTERVAL=Y ./vdf-timestamper --data-path REMOTE_DATA_DIR
 fn restart_remote_server(ssh_host: &str, rate_limit: usize, step_interval: u64) {
     // Two separate SSH commands:
     // 1. Kill + clean (blocking)
-    let kill_cmd = "killall -9 vdf-timestamper 2>/dev/null; sleep 1; cd ~/vdf-timestamper && rm -rf data";
+    let kill_cmd = format!(
+        "killall -9 vdf-timestamper 2>/dev/null; sleep 1; \
+         cd ~/vdf-timestamper && rm -rf {REMOTE_DATA_DIR}"
+    );
     let _ = Command::new("ssh")
         .arg(ssh_host)
-        .arg(kill_cmd)
+        .arg(&kill_cmd)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -1576,7 +1584,7 @@ fn restart_remote_server(ssh_host: &str, rate_limit: usize, step_interval: u64) 
     let start_cmd = format!(
         "cd ~/vdf-timestamper && ulimit -n 65535 && \
          RATE_LIMIT={rate_limit} STEP_INTERVAL={step_interval} \
-         nohup ./vdf-timestamper > /tmp/vdf-server.log 2>&1 &"
+         nohup ./vdf-timestamper --data-path {REMOTE_DATA_DIR} > /tmp/vdf-server.log 2>&1 &"
     );
     let status = Command::new("ssh")
         .arg("-f")          // fork to background — ssh parent exits immediately
