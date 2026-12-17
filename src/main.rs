@@ -22,7 +22,7 @@ use tracing::{error, info, warn};
 
 use api::AppState;
 use p2p::{P2pCommand, P2pConfig, P2pEvent, P2pStats};
-use persist::DataDir;
+use persist::{DataDir, QueuedBlob};
 use prover::ProverState;
 use settlement::SettlementEngine;
 use types::{Blob, GossipBlob, GossipStep, StepRecord};
@@ -97,6 +97,19 @@ async fn main() {
             (p, vec![])
         }
     };
+
+    // Blobs accepted before the last shutdown or crash but not yet committed
+    let queued_blobs = match data.load_queue() {
+        Ok(q) => q,
+        Err(e) => {
+            error!(error = %e, data_path = %args.data_path, "Failed to load queued blobs, refusing to start");
+            std::process::exit(1);
+        }
+    };
+    if !queued_blobs.is_empty() {
+        info!(count = queued_blobs.len(), "Recovered queued blobs");
+    }
+    metrics::BLOB_QUEUE_LENGTH.set(queued_blobs.len() as i64);
 
     let kzg_params = kzg_da::KzgParams::setup();
 
@@ -225,7 +238,7 @@ async fn main() {
 
     let state = Arc::new(AppState {
         prover: Mutex::new(prover),
-        blob_queue: Mutex::new(Vec::new()),
+        blob_queue: Mutex::new(queued_blobs),
         step_records: Mutex::new(recovered_records),
         data: data.clone(),
         rate_limiter: rate_limit::RateLimiter::new(
@@ -381,7 +394,7 @@ async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Rec
                 let already_queued = {
                     let q = state.blob_queue.lock().await;
                     q.iter().any(|b| {
-                        hex::encode(merkle::sha256(b.data.as_bytes())) == hash
+                        hex::encode(merkle::sha256(b.blob.data.as_bytes())) == hash
                     })
                 };
                 if already_queued {
@@ -393,9 +406,9 @@ async fn p2p_event_loop(state: Arc<AppState>, mut evt_rx: tokio::sync::mpsc::Rec
                     from = %source_peer,
                     "Received gossiped blob"
                 );
-                let mut q = state.blob_queue.lock().await;
-                q.push(gossip_blob.blob);
-                metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+                if let Err(e) = state.enqueue(gossip_blob.blob).await {
+                    error!(error = %e, hash = %hash, "Failed to save gossiped blob, dropping");
+                }
             }
             P2pEvent::ReceivedStep(gossip_step, source_peer) => {
                 let step_node = gossip_step
@@ -574,13 +587,16 @@ async fn step_loop(state: Arc<AppState>) {
     loop {
         tokio::time::sleep(interval).await;
 
-        let blobs: Vec<Blob> = {
+        let queued: Vec<QueuedBlob> = {
             let mut q = state.blob_queue.lock().await;
             if q.is_empty() {
                 continue;
             }
             std::mem::take(&mut *q)
         };
+
+        let (queue_ids, blobs): (Vec<u64>, Vec<Blob>) =
+            queued.into_iter().map(|q| (q.id, q.blob)).unzip();
 
         info!(count = blobs.len(), "Processing blobs");
         metrics::BLOB_QUEUE_LENGTH.set(0);
@@ -650,7 +666,9 @@ async fn step_loop(state: Arc<AppState>) {
                             node_id: Some(state.node_id.clone()),
                         };
                         if let Err(e) =
-                            state.data.save_step_atomic(&prover.chain_state(), &record)
+                            state
+                                .data
+                                .save_step_atomic(&prover.chain_state(), &record, &queue_ids)
                         {
                             error!(error = %e, "Failed to persist step");
                         }
@@ -703,8 +721,11 @@ async fn step_loop(state: Arc<AppState>) {
                     node_id: Some(state.node_id.clone()),
                 };
 
-                // Atomic persist: chain state + step record in one sled batch
-                if let Err(e) = state.data.save_step_atomic(&prover.chain_state(), &record) {
+                if let Err(e) =
+                    state
+                        .data
+                        .save_step_atomic(&prover.chain_state(), &record, &queue_ids)
+                {
                     error!(error = %e, "Failed to persist step atomically");
                 }
 
@@ -723,7 +744,11 @@ async fn step_loop(state: Arc<AppState>) {
                 error!(error = %e, "Step failed");
                 metrics::PROOF_VERIFY_FAILURES.inc();
                 let mut q = state.blob_queue.lock().await;
-                let mut returned = blobs;
+                let mut returned: Vec<QueuedBlob> = queue_ids
+                    .into_iter()
+                    .zip(blobs)
+                    .map(|(id, blob)| QueuedBlob { id, blob })
+                    .collect();
                 returned.append(&mut *q);
                 *q = returned;
             }

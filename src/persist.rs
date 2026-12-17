@@ -2,8 +2,19 @@ use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use sled::{
+    transaction::{ConflictableTransactionError, TransactionError},
+    Transactional,
+};
 
-use crate::types::StepRecord;
+use crate::types::{Blob, StepRecord};
+
+/// A blob accepted but not yet committed to a step, with its on-disk queue id.
+#[derive(Debug, Clone)]
+pub struct QueuedBlob {
+    pub id: u64,
+    pub blob: Blob,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ChainState {
@@ -26,6 +37,10 @@ fn default_iters() -> usize {
 #[derive(Clone)]
 pub struct DataDir {
     db: sled::Db,
+    /// Accepted but uncommitted blobs, keyed by big-endian id. Kept out of the main tree
+    /// because sled rewrites a whole node per change: sharing nodes with step records,
+    /// which can be megabytes each, would make every small queue write that expensive.
+    queue: sled::Tree,
     base: PathBuf,
 }
 
@@ -44,27 +59,88 @@ impl DataDir {
                 std::process::exit(1);
             }
         };
-        DataDir { db, base }
+        let queue = match db.open_tree("blob_queue") {
+            Ok(queue) => queue,
+            Err(e) => {
+                eprintln!("FATAL: failed to open blob queue at '{path}/db': {e}");
+                std::process::exit(1);
+            }
+        };
+        DataDir { db, queue, base }
     }
 
-    /// Save chain state + step record atomically in a single sled batch.
-    /// This is the crash-safe write path: either both are persisted or neither.
+    /// Save chain state + step record, and drop the step's blobs from the on-disk queue,
+    /// in a single sled transaction. This is the crash-safe write path: after a crash each blob
+    /// is either still queued or committed, never both and never neither.
     pub fn save_step_atomic(
         &self,
         state: &ChainState,
         record: &StepRecord,
+        queue_ids: &[u64],
     ) -> Result<(), String> {
         let state_bytes = serde_json::to_vec(state).map_err(|e| e.to_string())?;
         let record_bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
         let step_key = format!("step:{:08}", record.step_number);
 
-        let mut batch = sled::Batch::default();
-        batch.insert("chain_state", state_bytes);
-        batch.insert(step_key.as_bytes(), record_bytes);
+        let mut main_batch = sled::Batch::default();
+        main_batch.insert("chain_state", state_bytes);
+        main_batch.insert(step_key.as_bytes(), record_bytes);
+        let mut queue_batch = sled::Batch::default();
+        for id in queue_ids {
+            queue_batch.remove(&id.to_be_bytes());
+        }
 
-        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
+        (&*self.db, &self.queue)
+            .transaction(|(main, queue)| {
+                main.apply_batch(&main_batch)?;
+                queue.apply_batch(&queue_batch)?;
+                Ok::<(), ConflictableTransactionError<()>>(())
+            })
+            .map_err(|e| match e {
+                TransactionError::Storage(e) => e.to_string(),
+                TransactionError::Abort(()) => "transaction aborted".to_string(),
+            })?;
         self.db.flush().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Durably add a blob to the on-disk queue. Once this returns `Ok`, the blob
+    /// survives a crash.
+    ///
+    /// Blocks on disk I/O. Don't switch this to sled's `flush_async`: it runs on the same
+    /// thread pool sled uses to write its log, so a few concurrent calls deadlock the
+    /// database.
+    pub fn enqueue_blob(&self, blob: Blob) -> Result<QueuedBlob, String> {
+        let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
+        let id = self.db.generate_id().map_err(|e| e.to_string())?;
+        let key = id.to_be_bytes();
+        self.queue
+            .insert(key, bytes)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = self.db.flush() {
+            // The caller will report failure, so try not to commit the blob later.
+            let _ = self.queue.remove(key);
+            return Err(e.to_string());
+        }
+        Ok(QueuedBlob { id, blob })
+    }
+
+    /// Load blobs accepted but not yet committed, oldest first.
+    pub fn load_queue(&self) -> Result<Vec<QueuedBlob>, String> {
+        self.queue
+            .iter()
+            .map(|item| {
+                let (key, value) = item.map_err(|e| format!("read blob queue: {e}"))?;
+                let id = u64::from_be_bytes(
+                    key.as_ref()
+                        .try_into()
+                        .map_err(|_| "invalid blob queue key".to_string())?,
+                );
+                let blob = serde_json::from_slice(&value)
+                    .map_err(|e| format!("parse queued blob {id}: {e}"))?;
+                Ok(QueuedBlob { id, blob })
+            })
+            .collect()
     }
 
     /// Save chain state only (used for initial genesis write).
@@ -265,7 +341,6 @@ impl DataDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Blob;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn tmp_data_dir() -> DataDir {
@@ -326,7 +401,7 @@ mod tests {
             kzg_vk_hex: None,
             node_id: None,
         };
-        dd.save_step_atomic(&state, &record).unwrap();
+        dd.save_step_atomic(&state, &record, &[]).unwrap();
 
         let loaded_state = dd.load_chain_state().unwrap().unwrap();
         assert_eq!(loaded_state.step_count, 1);
@@ -362,7 +437,7 @@ mod tests {
                 kzg_vk_hex: None,
                 node_id: None,
             };
-            dd.save_step_atomic(&state, &record).unwrap();
+            dd.save_step_atomic(&state, &record, &[]).unwrap();
         }
 
         let records = dd.load_step_records().unwrap();
@@ -370,5 +445,129 @@ mod tests {
         for (i, r) in records.iter().enumerate() {
             assert_eq!(r.step_number, i);
         }
+    }
+
+    fn test_blob(data: &str) -> Blob {
+        Blob {
+            sequencer_id: "s1".into(),
+            data: data.into(),
+            received_at: 100,
+            encrypted: false,
+            nonce_hex: None,
+            commitment_hex: None,
+            tlock_ciphertext_hex: None,
+            tlock_round: None,
+            tlock_decrypted: None,
+        }
+    }
+
+    #[test]
+    fn queued_blobs_survive_reopen_until_committed() {
+        let dd = tmp_data_dir();
+        let path = dd.base.to_str().unwrap().to_string();
+        let a = dd.enqueue_blob(test_blob("a")).unwrap();
+        let b = dd.enqueue_blob(test_blob("b")).unwrap();
+        drop(dd);
+
+        let dd = DataDir::open(&path);
+        let queue = dd.load_queue().unwrap();
+        let data: Vec<_> = queue.iter().map(|q| q.blob.data.as_str()).collect();
+        assert_eq!(data, ["a", "b"]);
+
+        // Committing "a" removes it from the queue and leaves "b" alone.
+        let state = ChainState {
+            genesis_timestamp: 1000,
+            step_count: 1,
+            vdf_x_hex: "xx".into(),
+            vdf_y_hex: "yy".into(),
+            iters_per_step: 1024,
+        };
+        let record = StepRecord {
+            step_number: 0,
+            vdf_x: "xx".into(),
+            vdf_y: "yy".into(),
+            merkle_root: "rr".into(),
+            blobs: vec![a.blob],
+            created_at: 100,
+            da_chunk_root: None,
+            da_total_chunks: None,
+            da_data_chunks: None,
+            da_original_len: None,
+            kzg_commitment_hex: None,
+            kzg_vk_hex: None,
+            node_id: None,
+        };
+        dd.save_step_atomic(&state, &record, &[a.id]).unwrap();
+        drop(dd);
+
+        let dd = DataDir::open(&path);
+        let queue = dd.load_queue().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].id, b.id);
+        assert_eq!(dd.load_step_records().unwrap()[0].blobs[0].data, "a");
+    }
+
+    /// Concurrent enqueues racing with step commits must neither hang nor lose blobs.
+    #[test]
+    fn concurrent_enqueue_and_commit() {
+        const WRITERS: usize = 32;
+        const PER_WRITER: usize = 50;
+        let dd = tmp_data_dir();
+        let (tx, rx) = std::sync::mpsc::channel();
+        for w in 0..WRITERS {
+            let (dd, tx) = (dd.clone(), tx.clone());
+            std::thread::spawn(move || {
+                for i in 0..PER_WRITER {
+                    tx.send(dd.enqueue_blob(test_blob(&format!("{w}-{i}"))).unwrap())
+                        .unwrap();
+                }
+            });
+        }
+        drop(tx);
+
+        let mut committed = 0;
+        let mut step = 0;
+        while committed < WRITERS * PER_WRITER {
+            let first = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("enqueue hung");
+            let batch: Vec<QueuedBlob> = std::iter::once(first).chain(rx.try_iter()).collect();
+            let ids: Vec<u64> = batch.iter().map(|q| q.id).collect();
+            let state = ChainState {
+                genesis_timestamp: 1000,
+                step_count: step + 1,
+                vdf_x_hex: "xx".into(),
+                vdf_y_hex: "yy".into(),
+                iters_per_step: 1024,
+            };
+            let record = StepRecord {
+                step_number: step,
+                vdf_x: "xx".into(),
+                vdf_y: "yy".into(),
+                merkle_root: "rr".into(),
+                blobs: batch.into_iter().map(|q| q.blob).collect(),
+                created_at: 100,
+                da_chunk_root: None,
+                da_total_chunks: None,
+                da_data_chunks: None,
+                da_original_len: None,
+                kzg_commitment_hex: None,
+                kzg_vk_hex: None,
+                node_id: None,
+            };
+            dd.save_step_atomic(&state, &record, &ids).unwrap();
+            committed += ids.len();
+            step += 1;
+        }
+
+        assert!(dd.load_queue().unwrap().is_empty());
+        let saved: std::collections::HashSet<String> = dd
+            .load_step_records()
+            .unwrap()
+            .into_iter()
+            .flat_map(|r| r.blobs)
+            .map(|b| b.data)
+            .collect();
+        assert_eq!(saved.len(), WRITERS * PER_WRITER);
     }
 }

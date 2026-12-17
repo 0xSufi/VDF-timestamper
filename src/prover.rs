@@ -509,7 +509,7 @@ mod tests {
                 kzg_vk_hex: None,
                 node_id: None,
             };
-            data.save_step_atomic(&prover.chain_state(), &record).unwrap();
+            data.save_step_atomic(&prover.chain_state(), &record, &[]).unwrap();
             records.push(record);
         }
         (data, records)
@@ -547,7 +547,7 @@ mod tests {
         let (data, mut records) = saved_chain(1);
         records[0].merkle_root = hex::encode(merkle::sha256(b"altered"));
         let state = data.load_chain_state().unwrap().unwrap();
-        data.save_step_atomic(&state, &records[0]).unwrap();
+        data.save_step_atomic(&state, &records[0], &[]).unwrap();
 
         let err = ProverState::recover(&data).err().expect("must not look like a new chain");
         assert!(err.contains("doesn't match"), "{err}");

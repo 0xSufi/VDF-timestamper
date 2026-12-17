@@ -8,7 +8,7 @@ A cryptographic timestamping service that provides blockchain-equivalent orderin
 Client                          Server
   |                               |
   |-- POST /blob (encrypted) --→  |
-  |                               |-- queue blob
+  |                               |-- queue blob (saved to disk before accepting)
   |                               |
   |                         [every STEP_INTERVAL seconds]
   |                               |
