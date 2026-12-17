@@ -76,10 +76,20 @@ async fn main() {
 
     let data = DataDir::open(&args.data_path);
 
-    // Try to recover from disk, otherwise fresh start
+    // Recover from disk, or start fresh if nothing was saved. Never start a new
+    // chain over saved data that failed to recover: that would destroy it.
     let (prover, recovered_records) = match ProverState::recover(&data) {
-        Some((p, recs)) => (p, recs),
-        None => {
+        Ok(Some((p, recs))) => (p, recs),
+        Err(e) => {
+            error!(
+                error = %e,
+                data_path = %args.data_path,
+                "Saved chain could not be recovered, refusing to start. Nothing was overwritten. \
+                 Restore this directory from a backup, or use a different --data-path to start a new chain."
+            );
+            std::process::exit(1);
+        }
+        Ok(None) => {
             info!("Starting fresh chain");
             let p = ProverState::setup();
             data.save_chain_state(&p.chain_state())

@@ -5,7 +5,7 @@ use nova_snark::{
     traits::{snark::RelaxedR1CSSNARKTrait, Engine},
 };
 use std::time::Instant;
-use tracing::{error, info, warn};
+use tracing::info;
 
 use crate::circuit::{TimestampCircuit, VdfIteration};
 use crate::persist::{ChainState, DataDir};
@@ -89,24 +89,38 @@ impl ProverState {
         }
     }
 
-    /// Load from disk and replay the proof chain. Returns (ProverState, recovered StepRecords).
-    pub fn recover(data: &DataDir) -> Option<(Self, Vec<StepRecord>)> {
-        let state = data.load_chain_state()?;
-        let records = data.load_step_records();
+    /// Load from disk and replay the proof chain.
+    ///
+    /// Returns `Ok(None)` only when there are no saved steps. If saved data exists but
+    /// can't be replayed exactly, returns an error: the caller must not start a new
+    /// chain over it.
+    pub fn recover(data: &DataDir) -> Result<Option<(Self, Vec<StepRecord>)>, String> {
+        let records = data.load_step_records()?;
+        let Some(state) = data.load_chain_state()? else {
+            if records.is_empty() {
+                return Ok(None);
+            }
+            return Err(format!(
+                "found {} step records but no chain state",
+                records.len()
+            ));
+        };
 
         if records.len() != state.step_count {
-            warn!(
-                expected = state.step_count,
-                found = records.len(),
-                "Step count mismatch, starting fresh"
-            );
-            return None;
+            return Err(format!(
+                "step count mismatch: chain state says {}, found {} step records",
+                state.step_count,
+                records.len()
+            ));
         }
         if records.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let iters = state.iters_per_step;
+        if iters == 0 {
+            return Err("chain state has iters_per_step = 0".into());
+        }
         info!(steps = records.len(), iters, "Rebuilding proof chain from disk");
         let start = Instant::now();
 
@@ -123,12 +137,24 @@ impl ProverState {
         };
 
         for (i, rec) in records.iter().enumerate() {
-            let root_bytes = hex::decode(&rec.merkle_root).ok()?;
-            let root: [u8; 32] = root_bytes.try_into().ok()?;
-            if let Err(e) = prover.prove_step(&root) {
-                error!(step = i, error = %e, "Replay failed, starting fresh");
-                return None;
+            let root: [u8; 32] = hex::decode(&rec.merkle_root)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| format!("step {i}: invalid merkle root"))?;
+            prover
+                .prove_step(&root)
+                .map_err(|e| format!("step {i}: replay failed: {e}"))?;
+            if field_to_hex(&prover.vdf_x) != rec.vdf_x || field_to_hex(&prover.vdf_y) != rec.vdf_y
+            {
+                return Err(format!(
+                    "step {i}: replayed VDF output doesn't match the saved record"
+                ));
             }
+        }
+        if field_to_hex(&prover.vdf_x) != state.vdf_x_hex
+            || field_to_hex(&prover.vdf_y) != state.vdf_y_hex
+        {
+            return Err("replayed VDF output doesn't match the saved chain state".into());
         }
 
         info!(
@@ -137,7 +163,7 @@ impl ProverState {
             "Recovery complete"
         );
 
-        Some((prover, records))
+        Ok(Some((prover, records)))
     }
 
     /// Prove one step: advance VDF and commit a blob batch.

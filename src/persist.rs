@@ -77,16 +77,27 @@ impl DataDir {
         Ok(())
     }
 
-    pub fn load_chain_state(&self) -> Option<ChainState> {
-        let bytes = self.db.get("chain_state").ok()??;
-        serde_json::from_slice(&bytes).ok()
+    /// Load the saved chain state. `Ok(None)` means nothing was ever saved;
+    /// unreadable state is an error, so callers can't mistake it for a new chain.
+    pub fn load_chain_state(&self) -> Result<Option<ChainState>, String> {
+        match self.db.get("chain_state") {
+            Ok(None) => Ok(None),
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| format!("parse chain state: {e}")),
+            Err(e) => Err(format!("read chain state: {e}")),
+        }
     }
 
-    pub fn load_step_records(&self) -> Vec<StepRecord> {
+    /// Load all step records in order, failing on the first unreadable one.
+    pub fn load_step_records(&self) -> Result<Vec<StepRecord>, String> {
         self.db
             .scan_prefix("step:")
-            .filter_map(|r| r.ok())
-            .filter_map(|(_, v)| serde_json::from_slice(&v).ok())
+            .map(|item| {
+                let (key, value) = item.map_err(|e| format!("read step records: {e}"))?;
+                serde_json::from_slice(&value)
+                    .map_err(|e| format!("parse {}: {e}", String::from_utf8_lossy(&key)))
+            })
             .collect()
     }
 
@@ -275,7 +286,7 @@ mod tests {
             iters_per_step: 1024,
         };
         dd.save_chain_state(&state).unwrap();
-        let loaded = dd.load_chain_state().unwrap();
+        let loaded = dd.load_chain_state().unwrap().unwrap();
         assert_eq!(loaded.step_count, 5);
         assert_eq!(loaded.genesis_timestamp, 1000);
     }
@@ -317,10 +328,10 @@ mod tests {
         };
         dd.save_step_atomic(&state, &record).unwrap();
 
-        let loaded_state = dd.load_chain_state().unwrap();
+        let loaded_state = dd.load_chain_state().unwrap().unwrap();
         assert_eq!(loaded_state.step_count, 1);
 
-        let records = dd.load_step_records();
+        let records = dd.load_step_records().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].blobs[0].data, "hello");
     }
@@ -354,7 +365,7 @@ mod tests {
             dd.save_step_atomic(&state, &record).unwrap();
         }
 
-        let records = dd.load_step_records();
+        let records = dd.load_step_records().unwrap();
         assert_eq!(records.len(), 5);
         for (i, r) in records.iter().enumerate() {
             assert_eq!(r.step_number, i);
