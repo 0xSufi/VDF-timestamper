@@ -285,14 +285,33 @@ impl DataDir {
 
     // -- Remote chain persistence for P2P --
 
-    /// Save a step record from a remote node.
+    /// Save steps of a remote node's chain, along with the chain's metadata.
     /// Key format: `remote:{node_id}:step:{step_number:08}`
-    pub fn save_remote_step(&self, node_id: &str, record: &StepRecord) -> Result<(), String> {
-        let key = format!("remote:{node_id}:step:{:08}", record.step_number);
-        let bytes = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-        self.db
-            .insert(key.as_bytes(), bytes)
-            .map_err(|e| e.to_string())?;
+    pub fn save_remote_steps(
+        &self,
+        node_id: &str,
+        genesis_timestamp: u64,
+        iters_per_step: usize,
+        records: &[StepRecord],
+    ) -> Result<(), String> {
+        let mut batch = sled::Batch::default();
+        let meta = serde_json::json!({
+            "node_id": node_id,
+            "genesis_timestamp": genesis_timestamp,
+            "node_name": null,
+            "iters_per_step": iters_per_step,
+        });
+        batch.insert(
+            format!("remote:{node_id}:meta").as_bytes(),
+            serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
+        );
+        for record in records {
+            batch.insert(
+                format!("remote:{node_id}:step:{:08}", record.step_number).as_bytes(),
+                serde_json::to_vec(record).map_err(|e| e.to_string())?,
+            );
+        }
+        self.db.apply_batch(batch).map_err(|e| e.to_string())?;
         self.db.flush().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -322,29 +341,6 @@ impl DataDir {
             }
         }
         nodes.into_iter().collect()
-    }
-
-    /// Save metadata for a remote chain.
-    pub fn save_remote_chain_meta(
-        &self,
-        node_id: &str,
-        genesis_timestamp: u64,
-        node_name: Option<&str>,
-        iters_per_step: Option<usize>,
-    ) -> Result<(), String> {
-        let key = format!("remote:{node_id}:meta");
-        let meta = serde_json::json!({
-            "node_id": node_id,
-            "genesis_timestamp": genesis_timestamp,
-            "node_name": node_name,
-            "iters_per_step": iters_per_step,
-        });
-        let bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
-        self.db
-            .insert(key.as_bytes(), bytes)
-            .map_err(|e| e.to_string())?;
-        self.db.flush().map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     /// Load metadata for a remote chain: (genesis_timestamp, node_name, iters_per_step).

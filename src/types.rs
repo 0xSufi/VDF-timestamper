@@ -75,6 +75,22 @@ pub struct GossipStep {
     pub iters_per_step: usize,
 }
 
+/// Asks a peer for steps of its own chain, starting at `from_step`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepsRequest {
+    pub from_step: usize,
+}
+
+/// Consecutive steps of the responding peer's chain. May hold fewer than requested;
+/// `height` is the chain's full length.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepsResponse {
+    pub chain_genesis: u64,
+    pub iters_per_step: usize,
+    pub height: usize,
+    pub steps: Vec<StepRecord>,
+}
+
 fn default_iters_per_step() -> usize {
     1024
 }

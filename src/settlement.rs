@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::sync::ChainTip;
 use crate::types::{BlobSettlementStatus, ChainSummary, StepRecord};
 
 /// A remote VDF chain tracked by this node.
@@ -8,47 +9,24 @@ pub struct RemoteChain {
     pub node_id: String,
     pub node_name: Option<String>,
     pub genesis_timestamp: u64,
+    pub iters_per_step: usize,
     pub steps: Vec<StepRecord>,
 }
 
 impl RemoteChain {
-    pub fn new(node_id: String, genesis_timestamp: u64, node_name: Option<String>) -> Self {
+    pub fn new(
+        node_id: String,
+        genesis_timestamp: u64,
+        iters_per_step: usize,
+        node_name: Option<String>,
+    ) -> Self {
         Self {
             node_id,
             node_name,
             genesis_timestamp,
+            iters_per_step,
             steps: Vec::new(),
         }
-    }
-
-    /// Try to append a step, verifying VDF chain continuity.
-    /// Returns Ok(()) if accepted, Err(reason) if rejected.
-    pub fn try_append_step(
-        &mut self,
-        step: StepRecord,
-        prev_vdf_x: &str,
-        prev_vdf_y: &str,
-    ) -> Result<(), String> {
-        let expected_step = self.steps.len();
-        if step.step_number != expected_step {
-            return Err(format!(
-                "expected step {expected_step}, got {}",
-                step.step_number
-            ));
-        }
-
-        // For subsequent steps, prev must match the last step's output
-        if let Some(last) = self.steps.last() {
-            if prev_vdf_x != last.vdf_x || prev_vdf_y != last.vdf_y {
-                return Err(format!(
-                    "VDF chain break at step {}: prev ({},{}) != last ({},{})",
-                    step.step_number, prev_vdf_x, prev_vdf_y, last.vdf_x, last.vdf_y
-                ));
-            }
-        }
-
-        self.steps.push(step);
-        Ok(())
     }
 
     pub fn latest_step(&self) -> usize {
@@ -85,18 +63,59 @@ impl SettlementEngine {
         }
     }
 
-    /// Get or create a remote chain entry.
-    pub fn get_or_create_chain(
+    /// The end of our copy of a remote chain, or genesis if we have none of it.
+    pub fn tip(&self, node_id: &str) -> ChainTip {
+        self.remote_chains
+            .get(node_id)
+            .and_then(|c| c.steps.last())
+            .map_or_else(ChainTip::genesis, ChainTip::after)
+    }
+
+    /// Check that a chain's fixed properties match the copy we have, if any.
+    pub fn check_chain(
+        &self,
+        node_id: &str,
+        genesis_timestamp: u64,
+        iters_per_step: usize,
+    ) -> Result<(), String> {
+        match self.remote_chains.get(node_id) {
+            Some(c)
+                if c.genesis_timestamp != genesis_timestamp
+                    || c.iters_per_step != iters_per_step =>
+            {
+                Err(format!(
+                    "peer has switched to a different chain: genesis {genesis_timestamp}, {iters_per_step} iters; \
+                     known chain has genesis {}, {} iters",
+                    c.genesis_timestamp, c.iters_per_step
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Append an already verified step to a remote chain, which is created by its first
+    /// step. A rejected step never leaves an empty chain behind: that would count as a
+    /// chain of height 0 and hold up settlement.
+    pub fn append_step(
         &mut self,
         node_id: &str,
         genesis_timestamp: u64,
-        node_name: Option<String>,
-    ) -> &mut RemoteChain {
+        iters_per_step: usize,
+        step: StepRecord,
+    ) -> Result<(), String> {
+        self.check_chain(node_id, genesis_timestamp, iters_per_step)?;
+        let height = self.tip(node_id).height;
+        if step.step_number != height {
+            return Err(format!("expected step {height}, got {}", step.step_number));
+        }
         self.remote_chains
             .entry(node_id.to_string())
             .or_insert_with(|| {
-                RemoteChain::new(node_id.to_string(), genesis_timestamp, node_name)
+                RemoteChain::new(node_id.to_string(), genesis_timestamp, iters_per_step, None)
             })
+            .steps
+            .push(step);
+        Ok(())
     }
 
     /// Compute settlement status for all known blobs across all chains.
@@ -250,28 +269,24 @@ mod tests {
     }
 
     #[test]
-    fn remote_chain_append_validates_continuity() {
-        let mut chain = RemoteChain::new("node-b".into(), 1000, None);
+    fn append_step_requires_the_next_step_of_the_same_chain() {
+        let mut engine = SettlementEngine::new(6);
+        let step = |n| make_step(n, vec![], "x", "y");
 
-        // First step succeeds
-        let step0 = make_step(0, vec![], "x0", "y0");
-        assert!(chain
-            .try_append_step(step0, "genesis_x", "genesis_y")
-            .is_ok());
+        // A missed first step must not create an empty chain
+        assert!(engine.append_step("b", 1000, 1024, step(3)).is_err());
+        assert!(engine.remote_chains.is_empty());
 
-        // Second step with correct prev succeeds
-        let step1 = make_step(1, vec![], "x1", "y1");
-        assert!(chain.try_append_step(step1, "x0", "y0").is_ok());
+        engine.append_step("b", 1000, 1024, step(0)).unwrap();
+        engine.append_step("b", 1000, 1024, step(1)).unwrap();
+        assert_eq!(engine.tip("b").height, 2);
+        assert!(engine.append_step("b", 1000, 1024, step(1)).is_err());
+        assert!(engine.append_step("b", 1000, 1024, step(5)).is_err());
 
-        // Third step with wrong prev fails
-        let step2 = make_step(2, vec![], "x2", "y2");
-        assert!(chain
-            .try_append_step(step2, "wrong_x", "wrong_y")
-            .is_err());
-
-        // Out-of-order step fails
-        let step5 = make_step(5, vec![], "x5", "y5");
-        assert!(chain.try_append_step(step5, "x1", "y1").is_err());
+        // A different genesis or iteration count is a different chain
+        assert!(engine.append_step("b", 2000, 1024, step(2)).is_err());
+        assert!(engine.append_step("b", 1000, 512, step(2)).is_err());
+        assert_eq!(engine.tip("b").height, 2);
     }
 
     #[test]
@@ -309,11 +324,12 @@ mod tests {
     fn settlement_two_chains_quorum() {
         let mut engine = SettlementEngine::new(100); // high K so age doesn't trigger
 
-        let chain = engine.get_or_create_chain("node-b", 1000, None);
+        let mut chain = RemoteChain::new("node-b".into(), 1000, 1024, None);
         chain
             .steps
             .push(make_step(0, vec![make_blob("hello", "seq1")], "x0", "y0"));
         chain.steps.push(make_step(1, vec![], "x1", "y1"));
+        engine.remote_chains.insert("node-b".into(), chain);
 
         let local_steps = vec![
             make_step(0, vec![make_blob("hello", "seq1")], "x0", "y0"),

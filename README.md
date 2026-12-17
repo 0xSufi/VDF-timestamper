@@ -86,6 +86,8 @@ Each node runs its own VDF chain and shares blobs and steps with its peers over 
   --bootstrap-peers /ip4/127.0.0.1/tcp/4001
 ```
 
+A node that joins late, restarts, or misses a message asks its peers for the steps it lacks: when they connect, when it notices a gap, and every 30 seconds. Each node serves only its own chain, so following a chain needs a direct connection to the node that produces it.
+
 A node re-runs the VDF of every step it receives, and only accepts steps with 512 to 8192 iterations, so keep `VDF_ITERS` in that range when using P2P.
 
 A blob is **settled** once it appears in a strict majority of known chains (at least two), or once every known chain is more than `--settlement-delay` steps past it. Settled blobs get a global position, ordered by earliest step and then by hash. See `/settlement/status` and `/p2p/status`.
@@ -170,6 +172,7 @@ src/
 ├── erasure.rs       Reed-Solomon 8+8 erasure coding (for batches too large for KZG)
 ├── timelock.rs      drand quicknet client, tlock encrypt/decrypt, auto-decrypt loop
 ├── p2p.rs           libp2p gossip network
+├── sync.rs          Catch-up: fetching and verifying missed steps from peers
 ├── settlement.rs    Remote chain tracking and global blob ordering
 ├── crypto.rs        AES-256-GCM encrypt/decrypt
 ├── merkle.rs        SHA-256 Merkle tree with inclusion proofs
@@ -192,7 +195,7 @@ src/
 - **The exported proof doesn't identify the data.** Merkle roots are private inputs to the proof, so checking which blobs it covers also needs the step records.
 - **Equivocation isn't prevented.** Different data gives a different chain, but nothing stops one operator from running two chains.
 - **KZG chunks can be verified but not yet reconstructed.** Reconstruction is only implemented for Reed-Solomon, and the server has no endpoint for it.
-- **No P2P catch-up.** A node can only follow a peer's chain if it receives every step from the first one.
+- **New nodes hold back settlement.** Settling by age compares step numbers across chains, so when a new node starts its own chain, older blobs that only other chains hold go back to pending until the new chain is as long as theirs.
 
 ## References
 

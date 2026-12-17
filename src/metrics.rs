@@ -75,6 +75,14 @@ pub static P2P_STEPS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub static P2P_STEPS_SYNCED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "p2p_steps_synced_total",
+        "Total VDF steps fetched from peers during catch-up"
+    )
+    .unwrap()
+});
+
 pub static REMOTE_CHAINS_KNOWN: LazyLock<IntGauge> = LazyLock::new(|| {
     register_int_gauge!("remote_chains_known", "Number of known remote VDF chains").unwrap()
 });

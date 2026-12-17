@@ -276,9 +276,14 @@ pub fn verify_compressed(proof_bytes: &[u8], vk_bytes: &[u8], step_count: usize)
 }
 
 /// Convert a 32-byte hash to a field element (uses lower 128 bits).
-fn bytes_to_field(hash: &[u8; 32]) -> F1 {
+pub(crate) fn bytes_to_field(hash: &[u8; 32]) -> F1 {
     let lo = u128::from_le_bytes(hash[..16].try_into().unwrap());
     F1::from_u128(lo)
+}
+
+/// The VDF state every chain starts from, as hex (x, y).
+pub fn genesis_output() -> (String, String) {
+    (field_to_hex(&F1::ZERO), field_to_hex(&F1::ONE))
 }
 
 /// Encode a field element as hex (little-endian repr bytes).
