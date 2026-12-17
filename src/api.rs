@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use crate::merkle;
 use crate::p2p::{P2pCommand, P2pStats};
-use crate::persist::DataDir;
+use crate::persist::{DataDir, QueuedBlob};
 use crate::prover::ProverState;
 use crate::rate_limit::RateLimiter;
 use crate::settlement::SettlementEngine;
@@ -25,7 +25,9 @@ const SETTLEMENT_CACHE_TTL_SECS: u64 = 5;
 
 pub struct AppState {
     pub prover: Mutex<ProverState>,
-    pub blob_queue: Mutex<Vec<Blob>>,
+    /// Blobs waiting for the next step. Every entry is also in the on-disk queue;
+    /// add blobs through `enqueue`, not directly.
+    pub blob_queue: Mutex<Vec<QueuedBlob>>,
     pub step_records: Mutex<Vec<StepRecord>>,
     pub data: DataDir,
     pub rate_limiter: RateLimiter,
@@ -40,6 +42,26 @@ pub struct AppState {
     pub committed_blob_hashes: Mutex<lru::LruCache<String, ()>>,
     /// TTL cache for settlement computation (avoids O(all_blobs) recomputation per request).
     pub settlement_cache: Mutex<Option<(std::time::Instant, SettlementStatusResponse)>>,
+}
+
+impl AppState {
+    /// Save a blob to disk, then queue it for the next step. Returns its queue position.
+    ///
+    /// Runs on a blocking thread, which also means it finishes even if the caller is
+    /// cancelled: a blob never ends up on disk but missing from the in-memory queue.
+    pub async fn enqueue(self: &Arc<Self>, blob: Blob) -> Result<usize, String> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let queued = state.data.enqueue_blob(blob)?;
+            let mut q = state.blob_queue.blocking_lock();
+            let pos = q.len();
+            q.push(queued);
+            crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+            Ok(pos)
+        })
+        .await
+        .map_err(|e| format!("enqueue task: {e}"))?
+    }
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -85,11 +107,10 @@ async fn submit_blob(
         tlock_round: None,
         tlock_decrypted: None,
     };
-    let mut q = state.blob_queue.lock().await;
-    let pos = q.len();
-    q.push(blob.clone());
-    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-    drop(q);
+    let pos = state.enqueue(blob.clone()).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to save blob, rejecting submission");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     // Gossip to peers
     if let Some(tx) = &state.p2p_cmd_tx {
@@ -134,11 +155,10 @@ async fn submit_encrypted_blob(
         tlock_round: None,
         tlock_decrypted: None,
     };
-    let mut q = state.blob_queue.lock().await;
-    let pos = q.len();
-    q.push(blob.clone());
-    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-    drop(q);
+    let pos = state.enqueue(blob.clone()).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to save blob, rejecting submission");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     if let Some(tx) = &state.p2p_cmd_tx {
         let gossip = GossipBlob {
@@ -182,11 +202,10 @@ async fn submit_timelock_blob(
         tlock_round: Some(sub.tlock_round),
         tlock_decrypted: Some(false),
     };
-    let mut q = state.blob_queue.lock().await;
-    let pos = q.len();
-    q.push(blob.clone());
-    crate::metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-    drop(q);
+    let pos = state.enqueue(blob.clone()).await.map_err(|e| {
+        tracing::error!(error = %e, "Failed to save blob, rejecting submission");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
     if let Some(tx) = &state.p2p_cmd_tx {
         let gossip = GossipBlob {
