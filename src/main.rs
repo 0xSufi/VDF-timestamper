@@ -36,6 +36,10 @@ use clap::Parser;
 const MIN_ITERS_PER_STEP: usize = 512;
 const MAX_ITERS_PER_STEP: usize = 8192;
 
+/// Maximum serialized blob data in one step; the rest of the queue goes into the next step.
+/// Keeps every step small enough to send to peers that are catching up.
+const MAX_STEP_BYTES: usize = 4 * 1024 * 1024;
+
 /// Maximum steps a single peer can send per minute before rate limiting.
 const PEER_STEPS_PER_MINUTE: usize = 30;
 
@@ -584,28 +588,35 @@ async fn step_loop(state: Arc<AppState>) {
             .and_then(|s| s.parse().ok())
             .unwrap_or(10),
     );
+    let mut more_queued = false;
     loop {
-        tokio::time::sleep(interval).await;
+        // Work through a backlog without waiting
+        if !more_queued {
+            tokio::time::sleep(interval).await;
+        }
 
         let queued: Vec<QueuedBlob> = {
             let mut q = state.blob_queue.lock().await;
+            more_queued = false;
             if q.is_empty() {
                 continue;
             }
-            std::mem::take(&mut *q)
+            let batch = persist::take_batch(&mut q, MAX_STEP_BYTES);
+            more_queued = !q.is_empty();
+            metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
+            batch
         };
-        metrics::BLOB_QUEUE_LENGTH.set(0);
 
         // A step is seconds of CPU and disk work. On a runtime thread it can stall all
         // network I/O, so it runs on a blocking thread.
         let s = state.clone();
         match tokio::task::spawn_blocking(move || process_step(&s, queued)).await {
-            Ok(Some(gossip)) => {
-                if let Some(tx) = &state.p2p_cmd_tx {
+            Ok(Ok(gossip)) => {
+                if let (Some(tx), Some(gossip)) = (&state.p2p_cmd_tx, gossip) {
                     let _ = tx.send(P2pCommand::GossipStep(gossip)).await;
                 }
             }
-            Ok(None) => {}
+            Ok(Err(StepFailed)) => more_queued = false, // wait before retrying
             Err(e) => {
                 // Without this the server would keep accepting blobs but never commit them.
                 error!(
@@ -618,13 +629,19 @@ async fn step_loop(state: Arc<AppState>) {
     }
 }
 
+/// Proving a step failed; its blobs are back in the queue.
+struct StepFailed;
+
 /// Commit one batch of blobs as a new step. Blocking: call it off the async runtime.
 ///
 /// Returns the step to gossip if P2P is enabled. If proving fails, the blobs go back to
 /// the front of the queue.
-fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep> {
-    let (queue_ids, blobs): (Vec<u64>, Vec<Blob>) =
-        queued.into_iter().map(|q| (q.id, q.blob)).unzip();
+fn process_step(
+    state: &AppState,
+    queued: Vec<QueuedBlob>,
+) -> Result<Option<GossipStep>, StepFailed> {
+    let queue_ids: Vec<u64> = queued.iter().map(|q| q.id).collect();
+    let blobs: Vec<Blob> = queued.iter().map(|q| q.blob.clone()).collect();
     info!(count = blobs.len(), "Processing blobs");
 
     let mut leaf_hashes: Vec<[u8; 32]> = blobs
@@ -649,15 +666,11 @@ fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep>
         error!(error = %e, "Step failed");
         metrics::PROOF_VERIFY_FAILURES.inc();
         let mut q = state.blob_queue.blocking_lock();
-        let mut returned: Vec<QueuedBlob> = queue_ids
-            .into_iter()
-            .zip(blobs)
-            .map(|(id, blob)| QueuedBlob { id, blob })
-            .collect();
+        let mut returned = queued;
         returned.append(&mut *q);
         *q = returned;
         metrics::BLOB_QUEUE_LENGTH.set(q.len() as i64);
-        return None;
+        return Err(StepFailed);
     }
     metrics::VDF_STEP_DURATION.observe(step_start.elapsed().as_secs_f64());
     metrics::STEPS_TOTAL.inc();
@@ -704,7 +717,7 @@ fn process_step(state: &AppState, queued: Vec<QueuedBlob>) -> Option<GossipStep>
         da_chunks = da.total_chunks,
         "Step complete"
     );
-    gossip
+    Ok(gossip)
 }
 
 /// Data-availability details of an encoded blob batch.

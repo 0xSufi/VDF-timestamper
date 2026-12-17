@@ -14,6 +14,22 @@ use crate::types::{Blob, StepRecord};
 pub struct QueuedBlob {
     pub id: u64,
     pub blob: Blob,
+    /// Serialized size in bytes
+    pub size: usize,
+}
+
+/// Take blobs from the front of the queue, up to `max_bytes` in total but at least one.
+pub fn take_batch(queue: &mut Vec<QueuedBlob>, max_bytes: usize) -> Vec<QueuedBlob> {
+    let mut bytes = 0;
+    let fits = queue
+        .iter()
+        .take_while(|q| {
+            bytes += q.size;
+            bytes <= max_bytes
+        })
+        .count();
+    let rest = queue.split_off(fits.max(1).min(queue.len()));
+    std::mem::replace(queue, rest)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,6 +130,7 @@ impl DataDir {
         let bytes = serde_json::to_vec(&blob).map_err(|e| e.to_string())?;
         let id = self.db.generate_id().map_err(|e| e.to_string())?;
         let key = id.to_be_bytes();
+        let size = bytes.len();
         self.queue
             .insert(key, bytes)
             .map_err(|e| e.to_string())?;
@@ -122,7 +139,7 @@ impl DataDir {
             let _ = self.queue.remove(key);
             return Err(e.to_string());
         }
-        Ok(QueuedBlob { id, blob })
+        Ok(QueuedBlob { id, blob, size })
     }
 
     /// Load blobs accepted but not yet committed, oldest first.
@@ -138,7 +155,11 @@ impl DataDir {
                 );
                 let blob = serde_json::from_slice(&value)
                     .map_err(|e| format!("parse queued blob {id}: {e}"))?;
-                Ok(QueuedBlob { id, blob })
+                Ok(QueuedBlob {
+                    id,
+                    blob,
+                    size: value.len(),
+                })
             })
             .collect()
     }
@@ -569,5 +590,25 @@ mod tests {
             .map(|b| b.data)
             .collect();
         assert_eq!(saved.len(), WRITERS * PER_WRITER);
+    }
+
+    #[test]
+    fn take_batch_respects_size_and_order() {
+        let mut queue: Vec<QueuedBlob> = [40, 40, 40, 500, 10]
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| QueuedBlob {
+                id: i as u64,
+                blob: test_blob("x"),
+                size,
+            })
+            .collect();
+        let mut batches = Vec::new();
+        while !queue.is_empty() {
+            let batch = take_batch(&mut queue, 100);
+            batches.push(batch.iter().map(|q| q.id).collect::<Vec<_>>());
+        }
+        // The oversized blob still gets a batch of its own
+        assert_eq!(batches, [vec![0, 1], vec![2], vec![3], vec![4]]);
     }
 }
