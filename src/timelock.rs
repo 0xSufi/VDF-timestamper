@@ -1,6 +1,11 @@
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
+
+use crate::types::{Blob, StepRecord};
 
 /// Drand quicknet chain hash.
 const DRAND_CHAIN_HASH: &str =
@@ -32,7 +37,10 @@ pub struct DrandClient {
 impl DrandClient {
     /// Connect to drand quicknet and fetch chain info.
     pub async fn connect() -> Result<Self, String> {
-        let http = reqwest::Client::new();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| format!("http client: {e}"))?;
         let url = format!("{DRAND_API}/{DRAND_CHAIN_HASH}/info");
         let info: DrandChainInfo = http
             .get(&url)
@@ -164,7 +172,6 @@ pub fn timelock_decrypt(
     let mut file_key = Vec::new();
     tlock::decrypt(&mut file_key, tlock_ciphertext, signature)
         .map_err(|e| format!("tlock decrypt: {e}"))?;
-
     // tlock strips trailing zero bytes from its output, so restore the 16-byte length.
     // Otherwise about 1 in 256 random file keys would give the wrong AES key.
     if file_key.len() < 16 {
@@ -178,51 +185,103 @@ pub fn timelock_decrypt(
     crate::crypto::decrypt(&aes_key, nonce, aes_ciphertext)
 }
 
+/// Position of a blob: (index into step records, index into that step's blobs).
+type BlobPos = (usize, usize);
+
+/// Timelock blobs still waiting to be decrypted, grouped by drand round.
+fn pending_by_round(
+    records: &[StepRecord],
+    given_up: &HashSet<BlobPos>,
+) -> BTreeMap<u64, Vec<BlobPos>> {
+    let mut pending: BTreeMap<u64, Vec<BlobPos>> = BTreeMap::new();
+    for (step, rec) in records.iter().enumerate() {
+        for (index, blob) in rec.blobs.iter().enumerate() {
+            let Some(round) = blob.tlock_round else {
+                continue;
+            };
+            if blob.tlock_decrypted != Some(true) && !given_up.contains(&(step, index)) {
+                pending.entry(round).or_default().push((step, index));
+            }
+        }
+    }
+    pending
+}
+
+/// Decrypt a timelock blob and check the plaintext against its commitment.
+/// The result depends only on the inputs, so a failure is permanent.
+fn decrypt_blob(blob: &Blob, signature: &[u8]) -> Result<String, String> {
+    let tlock_ct = blob
+        .tlock_ciphertext_hex
+        .as_deref()
+        .and_then(|h| hex::decode(h).ok())
+        .ok_or("missing or invalid tlock ciphertext")?;
+    let aes_ct = hex::decode(&blob.data).map_err(|e| format!("decode AES ciphertext: {e}"))?;
+    let nonce: [u8; 12] = blob
+        .nonce_hex
+        .as_deref()
+        .and_then(|n| hex::decode(n).ok())
+        .and_then(|n| n.try_into().ok())
+        .ok_or("missing or invalid nonce")?;
+
+    let plaintext = timelock_decrypt(&tlock_ct, &aes_ct, &nonce, signature)?;
+    let commitment = hex::encode(crate::merkle::sha256(&plaintext));
+    if blob.commitment_hex.as_deref() != Some(commitment.as_str()) {
+        return Err("plaintext doesn't match its commitment".into());
+    }
+    Ok(String::from_utf8_lossy(&plaintext).to_string())
+}
+
+/// Fetch and decode the beacon signature for a round that has been published.
+async fn fetch_signature(drand: &DrandClient, round: u64) -> Result<Vec<u8>, String> {
+    let beacon = drand.get_beacon(round).await?;
+    if beacon.round != round {
+        return Err(format!("asked for round {round}, got {}", beacon.round));
+    }
+    hex::decode(&beacon.signature).map_err(|e| format!("decode beacon signature: {e}"))
+}
+
 /// Background task: poll drand and auto-decrypt tlock blobs when their rounds arrive.
 pub async fn auto_decrypt_loop(state: std::sync::Arc<crate::api::AppState>) {
-    let drand = match DrandClient::connect().await {
-        Ok(d) => d,
-        Err(e) => {
-            error!(error = %e, "Failed to connect to drand — timelock auto-decrypt disabled");
-            return;
+    let drand = loop {
+        match DrandClient::connect().await {
+            Ok(d) => break d,
+            Err(e) => {
+                warn!(error = %e, "Failed to connect to drand, retrying in 30s");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
         }
     };
 
-    let mut last_checked_round: u64 = 0;
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-        // Find the earliest pending tlock round across all step records
-        let pending_round = {
-            let recs = state.step_records.lock().await;
-            let mut earliest: Option<u64> = None;
-            for rec in recs.iter() {
-                for blob in &rec.blobs {
-                    if let Some(round) = blob.tlock_round {
-                        // Only if not yet decrypted
-                        if blob.tlock_decrypted != Some(true) {
-                            earliest = Some(match earliest {
-                                Some(e) => e.min(round),
-                                None => round,
-                            });
-                        }
-                    }
+    // The decrypted flag is only kept in memory. Restore it from saved reveals, so a
+    // restart doesn't fetch every past round again.
+    {
+        let mut recs = state.step_records.lock().await;
+        for rec in recs.iter_mut() {
+            for (index, blob) in rec.blobs.iter_mut().enumerate() {
+                if blob.tlock_round.is_some()
+                    && state
+                        .data
+                        .load_reveal(rec.step_number, index)
+                        .is_some_and(|(key, _)| key.starts_with("tlock:round:"))
+                {
+                    blob.tlock_decrypted = Some(true);
                 }
             }
-            earliest
-        };
+        }
+    }
 
-        let Some(target_round) = pending_round else {
-            continue;
-        };
+    // Blobs that can never be decrypted. Skipping them keeps one bad blob from holding
+    // up the rest.
+    let mut given_up: HashSet<BlobPos> = HashSet::new();
 
-        if target_round <= last_checked_round {
-            // Already tried this round, wait a bit more
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        let pending = pending_by_round(&state.step_records.lock().await, &given_up);
+        if pending.is_empty() {
             continue;
         }
 
-        // Check if this round is available yet
         let latest = match drand.latest_round().await {
             Ok(r) => r,
             Err(e) => {
@@ -231,135 +290,51 @@ pub async fn auto_decrypt_loop(state: std::sync::Arc<crate::api::AppState>) {
             }
         };
 
-        if latest < target_round {
-            // Round not yet available
-            continue;
-        }
-
-        // Fetch the beacon signature
-        let beacon = match drand.get_beacon(target_round).await {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(round = target_round, error = %e, "Failed to fetch drand beacon");
+        for (&round, blobs) in pending.range(..=latest) {
+            if round == 0 {
+                error!(count = blobs.len(), "Tlock blobs target round 0, which doesn't exist");
+                given_up.extend(blobs);
                 continue;
             }
-        };
-
-        let signature = match hex::decode(&beacon.signature) {
-            Ok(s) => s,
-            Err(e) => {
-                error!(round = target_round, error = %e, "Failed to decode beacon signature");
-                last_checked_round = target_round;
-                continue;
-            }
-        };
-
-        info!(round = target_round, "Drand round available, auto-decrypting tlock blobs");
-
-        // Decrypt all blobs for this round
-        let mut recs = state.step_records.lock().await;
-        for rec in recs.iter_mut() {
-            for (blob_idx, blob) in rec.blobs.iter_mut().enumerate() {
-                if blob.tlock_round != Some(target_round) {
+            let signature = match fetch_signature(&drand, round).await {
+                Ok(s) => s,
+                Err(e) => {
+                    // Possibly temporary: try again next pass, but don't hold up other rounds
+                    warn!(round, error = %e, "Failed to fetch drand beacon");
                     continue;
                 }
-                if blob.tlock_decrypted == Some(true) {
+            };
+            info!(round, count = blobs.len(), "Drand round available, auto-decrypting tlock blobs");
+
+            for &(step, index) in blobs {
+                let blob = state.step_records.lock().await[step].blobs[index].clone();
+                let sig = signature.clone();
+                // On a blocking thread: it's CPU work, and a panic on malformed input is
+                // then reported as an error instead of ending this loop.
+                let result = tokio::task::spawn_blocking(move || decrypt_blob(&blob, &sig))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("decryption crashed: {e}")));
+
+                let plaintext = match result {
+                    Ok(p) => p,
+                    Err(e) => {
+                        error!(step, blob = index, round, error = %e, "Tlock blob can't be decrypted, skipping it");
+                        given_up.insert((step, index));
+                        continue;
+                    }
+                };
+                if let Err(e) =
+                    state
+                        .data
+                        .save_reveal(step, index, &format!("tlock:round:{round}"), &plaintext)
+                {
+                    error!(step, blob = index, error = %e, "Failed to save tlock reveal, will retry");
                     continue;
                 }
-
-                let tlock_ct = match blob
-                    .tlock_ciphertext_hex
-                    .as_deref()
-                    .and_then(|h| hex::decode(h).ok())
-                {
-                    Some(ct) => ct,
-                    None => {
-                        error!(
-                            step = rec.step_number,
-                            blob = blob_idx,
-                            "Missing tlock ciphertext"
-                        );
-                        continue;
-                    }
-                };
-
-                let aes_ct = match hex::decode(&blob.data) {
-                    Ok(ct) => ct,
-                    Err(e) => {
-                        error!(step = rec.step_number, blob = blob_idx, error = %e, "Failed to decode AES ciphertext");
-                        continue;
-                    }
-                };
-
-                let nonce: [u8; 12] = match blob
-                    .nonce_hex
-                    .as_deref()
-                    .and_then(|n| hex::decode(n).ok())
-                    .and_then(|n| n.try_into().ok())
-                {
-                    Some(n) => n,
-                    None => {
-                        error!(
-                            step = rec.step_number,
-                            blob = blob_idx,
-                            "Missing or invalid nonce"
-                        );
-                        continue;
-                    }
-                };
-
-                match timelock_decrypt(&tlock_ct, &aes_ct, &nonce, &signature) {
-                    Ok(plaintext) => {
-                        // Verify commitment
-                        let computed = hex::encode(crate::merkle::sha256(&plaintext));
-                        let commitment_ok = blob
-                            .commitment_hex
-                            .as_deref()
-                            .map(|c| c == computed)
-                            .unwrap_or(false);
-
-                        if commitment_ok {
-                            let plaintext_str =
-                                String::from_utf8_lossy(&plaintext).to_string();
-                            if let Err(e) = state.data.save_reveal(
-                                rec.step_number,
-                                blob_idx,
-                                &format!("tlock:round:{target_round}"),
-                                &plaintext_str,
-                            ) {
-                                error!(error = %e, "Failed to save tlock reveal");
-                            }
-                            blob.tlock_decrypted = Some(true);
-                            info!(
-                                step = rec.step_number,
-                                blob = blob_idx,
-                                round = target_round,
-                                "Tlock blob auto-decrypted"
-                            );
-                        } else {
-                            warn!(
-                                step = rec.step_number,
-                                blob = blob_idx,
-                                "Tlock decryption succeeded but commitment mismatch"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        error!(
-                            step = rec.step_number,
-                            blob = blob_idx,
-                            round = target_round,
-                            error = %e,
-                            "Tlock decryption failed"
-                        );
-                    }
-                }
+                state.step_records.lock().await[step].blobs[index].tlock_decrypted = Some(true);
+                info!(step, blob = index, round, "Tlock blob auto-decrypted");
             }
         }
-
-        // Re-persist updated records (with tlock_decrypted flags)
-        // Note: we just update the in-memory state; the reveals are on disk
-        last_checked_round = target_round;
     }
 }
 
@@ -456,6 +431,54 @@ mod tests {
     /// Quicknet's beacon signature for round 1000.
     const ROUND_1000_SIG: &str = "b44679b9a59af2ec876b1a6b1ad52ea9b1615fc3982b19576350f93447cb1125e342b73a8dd2bacbe47e4b6b63ed5e39";
 
+    fn tlock_blob(round: u64, enc: &TimelockEncrypted) -> Blob {
+        Blob {
+            sequencer_id: "s1".into(),
+            data: hex::encode(&enc.aes_ciphertext),
+            received_at: 100,
+            encrypted: true,
+            nonce_hex: Some(hex::encode(enc.nonce)),
+            commitment_hex: Some(hex::encode(enc.commitment)),
+            tlock_ciphertext_hex: Some(hex::encode(&enc.tlock_ciphertext)),
+            tlock_round: Some(round),
+            tlock_decrypted: Some(false),
+        }
+    }
+
+    fn step(step_number: usize, blobs: Vec<Blob>) -> StepRecord {
+        StepRecord {
+            step_number,
+            vdf_x: String::new(),
+            vdf_y: String::new(),
+            merkle_root: String::new(),
+            blobs,
+            created_at: 0,
+            da_chunk_root: None,
+            da_total_chunks: None,
+            da_data_chunks: None,
+            da_original_len: None,
+            kzg_commitment_hex: None,
+            kzg_vk_hex: None,
+            node_id: None,
+        }
+    }
+
+    #[test]
+    fn decrypt_blob_accepts_valid_and_rejects_bad() {
+        let pk = hex::decode(QUICKNET_PK).unwrap();
+        let sig = hex::decode(ROUND_1000_SIG).unwrap();
+        let good = tlock_blob(1000, &timelock_encrypt(b"hello", &pk, 1000).unwrap());
+        assert_eq!(decrypt_blob(&good, &sig).unwrap(), "hello");
+
+        let mut truncated = good.clone();
+        truncated.tlock_ciphertext_hex = Some("00".into());
+        assert!(decrypt_blob(&truncated, &sig).is_err());
+
+        let mut wrong_commitment = good.clone();
+        wrong_commitment.commitment_hex = Some("00".repeat(32));
+        assert!(decrypt_blob(&wrong_commitment, &sig).is_err());
+    }
+
     #[test]
     fn file_keys_ending_in_zero_bytes_decrypt() {
         let pk = hex::decode(QUICKNET_PK).unwrap();
@@ -471,5 +494,27 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{zeros} trailing zeros: {e}"));
             assert_eq!(plaintext, b"hello");
         }
+    }
+
+    #[test]
+    fn undecryptable_blob_does_not_hide_other_rounds() {
+        let pk = hex::decode(QUICKNET_PK).unwrap();
+        let enc = timelock_encrypt(b"x", &pk, 1000).unwrap();
+        let mut done = tlock_blob(7, &enc);
+        done.tlock_decrypted = Some(true);
+        let records = vec![
+            step(0, vec![tlock_blob(10, &enc), tlock_blob(20, &enc)]),
+            // Committed later but for an earlier round
+            step(1, vec![done, tlock_blob(5, &enc)]),
+        ];
+
+        let pending = pending_by_round(&records, &HashSet::new());
+        assert_eq!(pending.keys().copied().collect::<Vec<_>>(), [5, 10, 20]);
+
+        let given_up = HashSet::from([(1, 1)]);
+        let pending = pending_by_round(&records, &given_up);
+        assert_eq!(pending[&10], [(0, 0)]);
+        assert_eq!(pending[&20], [(0, 1)]);
+        assert_eq!(pending.len(), 2);
     }
 }
