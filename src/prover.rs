@@ -476,4 +476,80 @@ mod tests {
         assert_eq!(prover.step_count, 2);
         prover.verify().expect("verify failed");
     }
+
+    // -- Recovery --
+
+    /// Prove `steps` steps, persisting each one the way the server does.
+    fn saved_chain(steps: usize) -> (DataDir, Vec<StepRecord>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vdf-recover-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let data = DataDir::open(dir.to_str().unwrap());
+        let mut prover = ProverState::setup();
+        let mut records = Vec::new();
+        for i in 0..steps {
+            let root = merkle::sha256(&[i as u8]);
+            prover.prove_step(&root).expect("prove failed");
+            let record = StepRecord {
+                step_number: i,
+                vdf_x: field_to_hex(&prover.vdf_x),
+                vdf_y: field_to_hex(&prover.vdf_y),
+                merkle_root: hex::encode(root),
+                blobs: vec![],
+                created_at: 0,
+                da_chunk_root: None,
+                da_total_chunks: None,
+                da_data_chunks: None,
+                da_original_len: None,
+                kzg_commitment_hex: None,
+                kzg_vk_hex: None,
+                node_id: None,
+            };
+            data.save_step_atomic(&prover.chain_state(), &record).unwrap();
+            records.push(record);
+        }
+        (data, records)
+    }
+
+    #[test]
+    fn recover_empty_dir_is_a_new_chain() {
+        let (data, _) = saved_chain(0);
+        assert!(ProverState::recover(&data).unwrap().is_none());
+    }
+
+    #[test]
+    fn recover_replays_saved_chain() {
+        let (data, saved) = saved_chain(2);
+        let (prover, records) = ProverState::recover(&data).unwrap().unwrap();
+        assert_eq!(prover.step_count, 2);
+        assert_eq!(records.len(), 2);
+        assert_eq!(field_to_hex(&prover.vdf_x), saved[1].vdf_x);
+        prover.verify().expect("recovered proof should verify");
+    }
+
+    #[test]
+    fn recover_errors_on_step_count_mismatch() {
+        let (data, _) = saved_chain(1);
+        let mut state = data.load_chain_state().unwrap().unwrap();
+        state.step_count = 2;
+        data.save_chain_state(&state).unwrap();
+
+        let err = ProverState::recover(&data).err().expect("must not look like a new chain");
+        assert!(err.contains("step count mismatch"), "{err}");
+    }
+
+    #[test]
+    fn recover_errors_when_replay_disagrees_with_saved_step() {
+        let (data, mut records) = saved_chain(1);
+        records[0].merkle_root = hex::encode(merkle::sha256(b"altered"));
+        let state = data.load_chain_state().unwrap().unwrap();
+        data.save_step_atomic(&state, &records[0]).unwrap();
+
+        let err = ProverState::recover(&data).err().expect("must not look like a new chain");
+        assert!(err.contains("doesn't match"), "{err}");
+    }
 }
