@@ -61,28 +61,20 @@ pub struct DataDir {
 }
 
 impl DataDir {
-    pub fn open(path: &str) -> Self {
+    pub fn open(path: &str) -> Result<Self, String> {
         let base = PathBuf::from(path);
-        if let Err(e) = fs::create_dir_all(&base) {
-            eprintln!("FATAL: failed to create data directory '{path}': {e}");
-            std::process::exit(1);
-        }
-        let db = match sled::open(base.join("db")) {
-            Ok(db) => db,
-            Err(e) => {
-                eprintln!("FATAL: failed to open database at '{path}/db': {e}");
-                eprintln!("Hint: if another instance is running, stop it first.");
-                std::process::exit(1);
-            }
-        };
-        let queue = match db.open_tree("blob_queue") {
-            Ok(queue) => queue,
-            Err(e) => {
-                eprintln!("FATAL: failed to open blob queue at '{path}/db': {e}");
-                std::process::exit(1);
-            }
-        };
-        DataDir { db, queue, base }
+        fs::create_dir_all(&base)
+            .map_err(|e| format!("failed to create data directory '{path}': {e}"))?;
+        let db = sled::open(base.join("db")).map_err(|e| {
+            format!(
+                "failed to open database at '{path}/db': {e}. \
+                 If another instance is running, stop it first."
+            )
+        })?;
+        let queue = db
+            .open_tree("blob_queue")
+            .map_err(|e| format!("failed to open blob queue at '{path}/db': {e}"))?;
+        Ok(DataDir { db, queue, base })
     }
 
     /// Save chain state + step record, and drop the step's blobs from the on-disk queue,
@@ -364,7 +356,22 @@ mod tests {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = format!("/tmp/vdf-sled-test-{}-{}", std::process::id(), n);
-        DataDir::open(&path)
+        DataDir::open(&path).unwrap()
+    }
+
+    /// Close and reopen a data directory. Retries because sled can release its file lock
+    /// slightly after the last handle is dropped.
+    fn reopen(dd: DataDir) -> DataDir {
+        let path = dd.base.to_str().unwrap().to_string();
+        drop(dd);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match DataDir::open(&path) {
+                Ok(dd) => return dd,
+                Err(e) if std::time::Instant::now() > deadline => panic!("{e}"),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            }
+        }
     }
 
     #[test]
@@ -481,12 +488,10 @@ mod tests {
     #[test]
     fn queued_blobs_survive_reopen_until_committed() {
         let dd = tmp_data_dir();
-        let path = dd.base.to_str().unwrap().to_string();
         let a = dd.enqueue_blob(test_blob("a")).unwrap();
         let b = dd.enqueue_blob(test_blob("b")).unwrap();
-        drop(dd);
 
-        let dd = DataDir::open(&path);
+        let dd = reopen(dd);
         let queue = dd.load_queue().unwrap();
         let data: Vec<_> = queue.iter().map(|q| q.blob.data.as_str()).collect();
         assert_eq!(data, ["a", "b"]);
@@ -515,9 +520,8 @@ mod tests {
             node_id: None,
         };
         dd.save_step_atomic(&state, &record, &[a.id]).unwrap();
-        drop(dd);
 
-        let dd = DataDir::open(&path);
+        let dd = reopen(dd);
         let queue = dd.load_queue().unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].id, b.id);

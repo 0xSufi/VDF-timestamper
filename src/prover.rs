@@ -493,7 +493,7 @@ mod tests {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::SeqCst)
         ));
-        let data = DataDir::open(dir.to_str().unwrap());
+        let data = DataDir::open(dir.to_str().unwrap()).unwrap();
         let mut prover = ProverState::setup();
         let mut records = Vec::new();
         for i in 0..steps {

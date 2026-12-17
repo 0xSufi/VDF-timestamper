@@ -73,7 +73,13 @@ async fn main() {
 
     info!("=== VDF Timestamping Server ===");
 
-    let data = DataDir::open(&args.data_path);
+    let data = match DataDir::open(&args.data_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("FATAL: {e}");
+            std::process::exit(1);
+        }
+    };
 
     // Recover from disk, or start fresh if nothing was saved. Never start a new
     // chain over saved data that failed to recover: that would destroy it.
