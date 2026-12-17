@@ -249,9 +249,18 @@ fn verify_merkle_proof(leaf_hash: &[u8; 32], proof: &MerkleProofResp, root_hex: 
 
 // ─── Server lifecycle ───────────────────────────────────────────────────────
 
+/// Throwaway data directory for locally started servers, unique to this process.
+/// Wiped on every start, so it must never be a real server's data directory.
+fn local_data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("vdf-adversarial-sim-{}", std::process::id()))
+}
+
 fn start_server(rate_limit: usize, step_interval: u64) -> Child {
-    let _ = std::fs::remove_dir_all("data");
+    let data_dir = local_data_dir();
+    let _ = std::fs::remove_dir_all(&data_dir);
     Command::new(SERVER_BIN)
+        .arg("--data-path")
+        .arg(&data_dir)
         .env("RATE_LIMIT", rate_limit.to_string())
         .env("STEP_INTERVAL", step_interval.to_string())
         .env("VDF_ITERS", "1024")
@@ -1861,6 +1870,6 @@ async fn main() {
 
     // Cleanup (local mode only)
     if !remote_mode {
-        let _ = std::fs::remove_dir_all("data");
+        let _ = std::fs::remove_dir_all(local_data_dir());
     }
 }
