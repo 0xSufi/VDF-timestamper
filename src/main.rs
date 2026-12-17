@@ -665,13 +665,7 @@ async fn step_loop(state: Arc<AppState>) {
                             kzg_vk_hex: None,
                             node_id: Some(state.node_id.clone()),
                         };
-                        if let Err(e) =
-                            state
-                                .data
-                                .save_step_atomic(&prover.chain_state(), &record, &queue_ids)
-                        {
-                            error!(error = %e, "Failed to persist step");
-                        }
+                        save_step_or_exit(&state, &prover, &record, &queue_ids);
                         gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
                         state.step_records.lock().await.push(record);
                         info!(step = prover.step_count, blobs = blobs.len(), "Step complete (RS fallback)");
@@ -721,13 +715,7 @@ async fn step_loop(state: Arc<AppState>) {
                     node_id: Some(state.node_id.clone()),
                 };
 
-                if let Err(e) =
-                    state
-                        .data
-                        .save_step_atomic(&prover.chain_state(), &record, &queue_ids)
-                {
-                    error!(error = %e, "Failed to persist step atomically");
-                }
+                save_step_or_exit(&state, &prover, &record, &queue_ids);
 
                 // Gossip step to peers
                 gossip_step(&state, &record, &prev_vdf_x, &prev_vdf_y, &prover).await;
@@ -753,6 +741,31 @@ async fn step_loop(state: Arc<AppState>) {
                 *q = returned;
             }
         }
+    }
+}
+
+/// Persist a completed step, or stop the server if that fails.
+///
+/// Carrying on would extend the in-memory chain past what is on disk, leaving a gap that
+/// makes the saved chain unrecoverable. Stopping is safe: the step's blobs are still in
+/// the on-disk queue and are committed after a restart.
+fn save_step_or_exit(
+    state: &AppState,
+    prover: &ProverState,
+    record: &StepRecord,
+    queue_ids: &[u64],
+) {
+    if let Err(e) = state
+        .data
+        .save_step_atomic(&prover.chain_state(), record, queue_ids)
+    {
+        error!(
+            error = %e,
+            step = record.step_number,
+            "Failed to save step, stopping. Its blobs are still queued on disk and will be \
+             committed after a restart."
+        );
+        std::process::exit(1);
     }
 }
 
