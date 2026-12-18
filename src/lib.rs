@@ -1,5 +1,6 @@
 pub mod api;
 pub mod circuit;
+pub mod conn_limit;
 pub mod crypto;
 pub mod erasure;
 pub mod kzg_da;

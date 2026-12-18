@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use libp2p::{
+    connection_limits::{self, ConnectionLimits},
     core::ConnectedPoint,
     gossipsub, identify, mdns,
     multiaddr::Protocol,
@@ -40,6 +41,8 @@ pub struct P2pConfig {
     pub bootstrap_peers: Vec<String>,
     pub node_name: String,
     pub keypair_path: String,
+    /// Most incoming connections to hold.
+    pub max_connections: usize,
 }
 
 pub enum P2pCommand {
@@ -75,6 +78,7 @@ struct VdfBehaviour {
     mdns: mdns::tokio::Behaviour,
     identify: identify::Behaviour,
     steps: request_response::json::Behaviour<StepsRequest, StepsResponse>,
+    limits: connection_limits::Behaviour,
 }
 
 fn load_or_generate_keypair(path: &str) -> libp2p::identity::Keypair {
@@ -118,6 +122,7 @@ pub async fn spawn_p2p(
 
     info!(peer_id = %peer_id_str, name = %config.node_name, "Starting P2P node");
 
+    let max_connections = config.max_connections as u32;
     let mut swarm = SwarmBuilder::with_existing_identity(keypair)
         .with_tokio()
         .with_tcp(
@@ -155,11 +160,21 @@ pub async fn spawn_p2p(
                 request_response::Config::default().with_request_timeout(STEPS_REQUEST_TIMEOUT),
             );
 
+            // Only incoming ones, so a flood can't stop us from dialing our own peers.
+            // Pending ones hold a file too, so they come out of the same budget.
+            let pending = (max_connections / 4).max(1);
+            let limits = connection_limits::Behaviour::new(
+                ConnectionLimits::default()
+                    .with_max_pending_incoming(Some(pending))
+                    .with_max_established_incoming(Some((max_connections - pending).max(1))),
+            );
+
             Ok(VdfBehaviour {
                 gossipsub,
                 mdns,
                 identify,
                 steps,
+                limits,
             })
         })
         .map_err(|e| format!("behaviour: {e}"))?

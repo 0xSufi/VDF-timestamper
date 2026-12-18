@@ -53,6 +53,7 @@ libp2p = { version = "0.54", features = [
 ] }
 futures = "0.3"
 lru = "0.12"
+rlimit = "0.11"
 
 [dev-dependencies]
 proptest = "1"

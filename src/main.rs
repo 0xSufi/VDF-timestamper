@@ -1,5 +1,6 @@
 mod api;
 mod circuit;
+mod conn_limit;
 mod crypto;
 mod erasure;
 mod kzg_da;
@@ -22,6 +23,8 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use api::AppState;
+use axum::serve::ListenerExt;
+use conn_limit::LimitedListener;
 use p2p::{P2pCommand, P2pConfig, P2pEvent, P2pStats};
 use persist::{DataDir, QueuedBlob};
 use prover::ProverState;
@@ -72,6 +75,14 @@ async fn main() {
     let args = Args::parse();
 
     info!("=== VDF Timestamping Server ===");
+
+    let (open_files, limits) = conn_limit::raise_open_file_limit();
+    info!(
+        open_files,
+        max_http_connections = limits.http,
+        max_p2p_connections = limits.p2p,
+        "Open-file limit"
+    );
 
     let data = match DataDir::open(&args.data_path) {
         Ok(data) => data,
@@ -148,6 +159,7 @@ async fn main() {
             bootstrap_peers: bootstrap,
             node_name: node_name.clone(),
             keypair_path,
+            max_connections: limits.p2p,
         };
 
         match p2p::spawn_p2p(config, p2p_stats.clone(), sync_tx.clone()).await {
@@ -269,6 +281,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    // tap_io is a no-op that lets axum pass on the client address for our listener type
+    let listener =
+        LimitedListener::new(listener, limits.http, conn_limit::HTTP_IDLE_TIMEOUT).tap_io(|_| {});
     if let Err(e) = axum::serve(
         listener,
         api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
