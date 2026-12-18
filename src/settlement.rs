@@ -121,7 +121,11 @@ impl SettlementEngine {
     /// Compute settlement status for all known blobs across all chains.
     /// A blob is "settled" when:
     ///   - N >= 2 AND seen in >= ceil(N/2)+1 chains (strict majority), OR
-    ///   - Aged >= K steps (min chain height is at least K steps past the blob's step)
+    ///   - Aged: some chain that holds it has built more than K steps on top of it
+    ///
+    /// Age is measured within a chain that holds the blob, because step numbers of
+    /// different chains are unrelated: comparing a blob's step in one chain with the
+    /// height of another would let a new, short chain un-settle everything older.
     ///
     /// With only 1 chain (no peers), quorum is impossible — blobs can only
     /// settle via age, preventing false settlement claims in single-node mode.
@@ -168,12 +172,13 @@ impl SettlementEngine {
             }
         }
 
-        // Compute minimum chain height across all chains
-        let local_height = local_steps.len();
-        let min_height = std::iter::once(local_height)
-            .chain(self.remote_chains.values().map(|c| c.latest_step()))
-            .min()
-            .unwrap_or(0);
+        let heights: HashMap<&str, usize> = std::iter::once((local_node_id, local_steps.len()))
+            .chain(
+                self.remote_chains
+                    .iter()
+                    .map(|(id, c)| (id.as_str(), c.latest_step())),
+            )
+            .collect();
 
         // Sort by (earliest_step, blob_hash) for deterministic global ordering
         let mut entries: Vec<(usize, String, String, Vec<(String, usize)>)> = blob_map
@@ -188,13 +193,15 @@ impl SettlementEngine {
         entries
             .into_iter()
             .enumerate()
-            .map(|(pos, (earliest_step, hash, seq_id, appearances))| {
+            .map(|(pos, (_, hash, seq_id, appearances))| {
                 let unique_chains: HashSet<&str> =
                     appearances.iter().map(|(c, _)| c.as_str()).collect();
                 let chain_count = unique_chains.len();
 
                 let quorum_met = chain_count >= quorum;
-                let age_met = min_height > earliest_step + self.settlement_delay_k;
+                let age_met = appearances
+                    .iter()
+                    .any(|(chain, step)| heights[chain.as_str()] > step + self.settlement_delay_k);
                 let settled = quorum_met || age_met;
 
                 BlobSettlementStatus {
@@ -314,10 +321,41 @@ mod tests {
             make_step(3, vec![], "x3", "y3"),
         ];
         let statuses = engine.compute_settlement(&local_steps, "node-a");
-        // "hello" at step 0: min_height=4 > 0+2, settled by age
-        // "world" at step 1: min_height=4 > 1+2, settled by age
+        // "hello" at step 0: height 4 > 0+2, settled by age
+        // "world" at step 1: height 4 > 1+2, settled by age
         assert!(statuses.iter().all(|s| s.settled));
         assert_eq!(statuses.len(), 2);
+    }
+
+    #[test]
+    fn a_new_short_chain_does_not_unsettle_older_blobs() {
+        let mut engine = SettlementEngine::new(2);
+        let mut local_steps = vec![make_step(0, vec![make_blob("old", "seq1")], "x", "y")];
+        local_steps.extend((1..10).map(|n| make_step(n, vec![], "x", "y")));
+        let settled = |engine: &SettlementEngine, data: &str| {
+            let hash = hex::encode(crate::merkle::sha256(data.as_bytes()));
+            let statuses = engine.compute_settlement(&local_steps, "node-a");
+            statuses
+                .iter()
+                .find(|s| s.blob_hash == hash)
+                .unwrap()
+                .settled
+        };
+        assert!(settled(&engine, "old"));
+
+        // A peer starts its own chain, with a blob of its own
+        let new = make_step(0, vec![make_blob("new", "seq2")], "x", "y");
+        engine.append_step("node-b", 2000, 1024, new).unwrap();
+        assert!(settled(&engine, "old"));
+        // Its blob is in one chain of two and only one step deep there
+        assert!(!settled(&engine, "new"));
+
+        // Once the new chain has built more than K steps on top, that blob settles too
+        for n in 1..=3 {
+            let step = make_step(n, vec![], "x", "y");
+            engine.append_step("node-b", 2000, 1024, step).unwrap();
+        }
+        assert!(settled(&engine, "new"));
     }
 
     #[test]
