@@ -159,6 +159,7 @@ async fn main() {
             bootstrap_peers: bootstrap,
             node_name: node_name.clone(),
             keypair_path,
+            max_connections: limits.p2p,
         };
 
         match p2p::spawn_p2p(config, p2p_stats.clone(), sync_tx.clone()).await {
