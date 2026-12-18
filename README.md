@@ -69,7 +69,7 @@ STEP_INTERVAL=5 RATE_LIMIT=200 VDF_ITERS=1024 ./target/release/vdf-timestamper
 | `--p2p-port` | `0` | P2P listen port (`0` disables P2P) |
 | `--bootstrap-peers` | none | Comma-separated peer multiaddrs to dial |
 | `--node-name` | random | Human-readable node name |
-| `--settlement-delay` | `6` | Steps before a blob settles by age |
+| `--settlement-delay` | `6` | Steps a chain must build on a blob before it settles by age |
 
 Accepted blobs are saved to disk before the API responds, so they survive a crash. On restart the server replays its saved chain, which takes longer as the chain grows. If the saved chain can't be replayed, the server exits without changing it: restore the data directory from a backup, or use a different `--data-path` to start a new chain.
 
@@ -92,7 +92,7 @@ A node that joins late, restarts, or misses a message asks its peers for the ste
 
 A node re-runs the VDF of every step it receives, and only accepts steps with 512 to 8192 iterations, so keep `VDF_ITERS` in that range when using P2P.
 
-A blob is **settled** once it appears in a strict majority of known chains (at least two), or once every known chain is more than `--settlement-delay` steps past it. Settled blobs get a global position, ordered by earliest step and then by hash. See `/settlement/status` and `/p2p/status`.
+A blob is **settled** once it appears in a strict majority of known chains (at least two), or once a chain that holds it has built more than `--settlement-delay` steps on top of it. Settled blobs get a global position, ordered by earliest step and then by hash. See `/settlement/status` and `/p2p/status`.
 
 ## API
 
@@ -197,7 +197,7 @@ src/
 - **The exported proof doesn't identify the data.** Merkle roots are private inputs to the proof, so checking which blobs it covers also needs the step records.
 - **Equivocation isn't prevented.** Different data gives a different chain, but nothing stops one operator from running two chains.
 - **KZG chunks can be verified but not yet reconstructed.** Reconstruction is only implemented for Reed-Solomon, and the server has no endpoint for it.
-- **New nodes hold back settlement.** Settling by age compares step numbers across chains, so when a new node starts its own chain, older blobs that only other chains hold go back to pending until the new chain is as long as theirs.
+- **Settlement is each node's own view.** It depends on which chains the node knows, so two nodes can disagree, and a blob settled by majority can go back to pending when another chain joins. Global positions aren't final either: they follow step numbers, which are unrelated between chains, so a new chain's blobs are placed among the oldest.
 
 ## References
 
