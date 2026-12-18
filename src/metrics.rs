@@ -75,6 +75,14 @@ pub static P2P_STEPS_RECEIVED: LazyLock<IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+pub static HTTP_CONNECTIONS_REJECTED: LazyLock<IntCounter> = LazyLock::new(|| {
+    register_int_counter!(
+        "http_connections_rejected_total",
+        "HTTP connections closed because their address had too many open"
+    )
+    .unwrap()
+});
+
 pub static P2P_STEPS_SYNCED: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!(
         "p2p_steps_synced_total",
