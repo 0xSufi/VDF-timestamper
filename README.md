@@ -73,7 +73,7 @@ STEP_INTERVAL=5 RATE_LIMIT=200 VDF_ITERS=1024 ./target/release/vdf-timestamper
 
 Accepted blobs are saved to disk before the API responds, so they survive a crash. On restart the server replays its saved chain, which takes longer as the chain grows. If the saved chain can't be replayed, the server exits without changing it: restore the data directory from a backup, or use a different `--data-path` to start a new chain.
 
-At startup the server raises its open-file limit as far as the system allows, up to 65,536, and logs the result. HTTP clients can hold up to a quarter of it and P2P peers up to an eighth, leaving the rest for the database. Further connections wait until one closes, and HTTP connections idle for 60 seconds are closed.
+At startup the server raises its open-file limit as far as the system allows, up to 65,536, and logs the result. HTTP clients can hold up to a quarter of it and P2P peers up to an eighth, leaving the rest for the database. Further connections wait until one closes, and HTTP connections idle for 60 seconds are closed. One address can hold at most an eighth of the HTTP connections, and any more from it are closed at once. Connections from the same machine are exempt, so this doesn't apply to clients behind a reverse proxy running there.
 
 ## Running Multiple Nodes
 

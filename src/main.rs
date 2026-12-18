@@ -24,7 +24,7 @@ use tracing::{error, info, warn};
 
 use api::AppState;
 use axum::serve::ListenerExt;
-use conn_limit::LimitedListener;
+use conn_limit::{LimitedListener, HTTP_IDLE_TIMEOUT};
 use p2p::{P2pCommand, P2pConfig, P2pEvent, P2pStats};
 use persist::{DataDir, QueuedBlob};
 use prover::ProverState;
@@ -80,6 +80,7 @@ async fn main() {
     info!(
         open_files,
         max_http_connections = limits.http,
+        max_http_connections_per_ip = limits.http_per_ip,
         max_p2p_connections = limits.p2p,
         "Open-file limit"
     );
@@ -283,7 +284,8 @@ async fn main() {
     };
     // tap_io is a no-op that lets axum pass on the client address for our listener type
     let listener =
-        LimitedListener::new(listener, limits.http, conn_limit::HTTP_IDLE_TIMEOUT).tap_io(|_| {});
+        LimitedListener::new(listener, limits.http, limits.http_per_ip, HTTP_IDLE_TIMEOUT)
+            .tap_io(|_| {});
     if let Err(e) = axum::serve(
         listener,
         api::router(state).into_make_service_with_connect_info::<SocketAddr>(),
